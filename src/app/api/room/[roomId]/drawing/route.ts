@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseServerAdmin } from "@/lib/supabaseServerAdmin";
-import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
-import { verifyRoomAccessTicket } from "@/lib/passwordSecurity";
-import { resolveCallerIdentity } from "@/lib/serverAuth";
+import {
+  verifyRoomAccessTicket,
+  TicketSecretConfigError,
+} from "@/lib/passwordSecurity";
+import {
+  AuthServiceUnavailableError,
+  extractAccessTicket,
+  isNotFoundDbError,
+  isValidRoomUuid,
+  resolveCallerIdentity,
+} from "@/lib/serverAuth";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
 
@@ -13,38 +21,55 @@ interface RouteContext {
 export async function POST(req: NextRequest, context: RouteContext) {
   try {
     const { roomId } = await context.params;
-    if (!roomId) {
-      return NextResponse.json({ message: "Room ID is required" }, { status: 400 });
+    if (!isValidRoomUuid(roomId)) {
+      return NextResponse.json({ message: "Valid room UUID is required" }, { status: 400 });
     }
 
-    const body = await req.json().catch(() => ({}));
-    const { drawing, userId, accessTicket } = body;
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const drawing = body.drawing;
 
     if (!drawing || typeof drawing !== "string") {
       return NextResponse.json({ message: "Drawing data is required" }, { status: 400 });
     }
 
-    const dbClient = getSupabaseServerAdmin() || (isSupabaseConfigured ? supabase : null);
+    const dbClient = getSupabaseServerAdmin();
     if (!dbClient) {
-      return NextResponse.json({ message: "Database not configured" }, { status: 503 });
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
-    // 1. Check room permissions
+    // Include `password` strictly server-side to validate room-state ticket fingerprint
     const { data: room, error: fetchErr } = await dbClient
       .from(DRAWING_ROOM_TABLE)
-      .select("id, owner, isPublic, isPasswordProtected")
+      .select("id, owner, isPublic, isPasswordProtected, password")
       .eq("id", roomId)
       .single();
 
-    if (fetchErr || !room) {
+    if (fetchErr) {
+      if (isNotFoundDbError(fetchErr)) {
+        return NextResponse.json({ message: "Room not found" }, { status: 404 });
+      }
+      console.error("Database room lookup error in POST /drawing:", fetchErr);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
+    }
+
+    if (!room) {
       return NextResponse.json({ message: "Room not found" }, { status: 404 });
     }
 
     const callerIdentity = await resolveCallerIdentity(req, body);
+    const accessTicket = extractAccessTicket(req, body);
+    const roomState = {
+      isPublic: Boolean(room.isPublic),
+      isPasswordProtected: Boolean(room.isPasswordProtected),
+      password: room.password,
+    };
     const isOwner = Boolean(callerIdentity && callerIdentity.userId === room.owner);
-    const hasValidTicket = Boolean(accessTicket && verifyRoomAccessTicket(accessTicket, roomId));
+    const hasValidTicket = Boolean(
+      callerIdentity &&
+        accessTicket &&
+        verifyRoomAccessTicket(accessTicket, roomId, callerIdentity.userId, roomState)
+    );
 
-    // If private or password protected, require ownership or valid access ticket
     if (!room.isPublic || room.isPasswordProtected) {
       if (!isOwner && !hasValidTicket) {
         return NextResponse.json(
@@ -56,7 +81,6 @@ export async function POST(req: NextRequest, context: RouteContext) {
 
     const now = new Date().toISOString();
 
-    // 2. Perform safe update
     const { error: updateErr } = await dbClient
       .from(DRAWING_ROOM_TABLE)
       .update({
@@ -66,12 +90,25 @@ export async function POST(req: NextRequest, context: RouteContext) {
       .eq("id", roomId);
 
     if (updateErr) {
-      return NextResponse.json({ message: "Failed to update drawing: " + updateErr.message }, { status: 500 });
+      console.error("Database drawing update error:", updateErr);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
     return NextResponse.json({ success: true, updated_at: now });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal error";
-    return NextResponse.json({ message }, { status: 500 });
+    if (err instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    if (err instanceof AuthServiceUnavailableError) {
+      return NextResponse.json(
+        { message: "Authentication service unavailable" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in POST /drawing:", err);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }

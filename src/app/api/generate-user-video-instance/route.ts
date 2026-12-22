@@ -1,15 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { StreamChat } from "stream-chat";
 import { getSupabaseServerAdmin } from "@/lib/supabaseServerAdmin";
-import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
-import { verifyRoomAccessTicket } from "@/lib/passwordSecurity";
-import { resolveCallerIdentity } from "@/lib/serverAuth";
+import {
+  verifyRoomAccessTicket,
+  TicketSecretConfigError,
+} from "@/lib/passwordSecurity";
+import {
+  AuthServiceUnavailableError,
+  extractAccessTicket,
+  isNotFoundDbError,
+  isValidRoomUuid,
+  resolveCallerIdentity,
+} from "@/lib/serverAuth";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Rate limiting map: ip -> { count: number, resetAt: number }
+// Note: Distributed rate limiting (e.g. Upstash Redis) is scheduled for Phase P2 (H-6).
 const tokenRateLimit = new Map<string, { count: number; resetAt: number }>();
 const MAX_TOKEN_REQUESTS = 20;
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
@@ -41,7 +48,7 @@ function generateStreamJwtToken(secretKey: string, userId: string): string {
     JSON.stringify({
       user_id: userId,
       iat: now,
-      exp: exp,
+      exp,
     })
   ).toString("base64url");
 
@@ -64,88 +71,92 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json().catch(() => ({}));
-    const { userId, roomId, callId, accessTicket } = body;
-    const targetRoomId = (roomId || callId || "").trim();
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawUserId = typeof body.userId === "string" ? body.userId.trim() : null;
+    const targetRoomId = (
+      typeof body.roomId === "string"
+        ? body.roomId
+        : typeof body.callId === "string"
+        ? body.callId
+        : ""
+    ).trim();
 
-    if (!userId || typeof userId !== "string" || userId.trim().length < 2) {
-      return NextResponse.json({ message: "Valid user ID is required" }, { status: 400 });
+    if (!isValidRoomUuid(targetRoomId)) {
+      return NextResponse.json({ message: "Valid room UUID is required" }, { status: 400 });
     }
 
-    const cleanUserId = userId.trim();
-    if (!/^[a-zA-Z0-9_-]{2,100}$/.test(cleanUserId)) {
-      return NextResponse.json({ message: "User ID contains invalid characters" }, { status: 400 });
-    }
-
-    // Room ID is strictly required to join a video session
-    if (!targetRoomId) {
-      return NextResponse.json(
-        { message: "Associated room ID is required to generate video call token" },
-        { status: 400 }
-      );
-    }
-
-    if (!UUID_REGEX.test(targetRoomId)) {
-      return NextResponse.json({ message: "Invalid room ID format" }, { status: 400 });
-    }
-
-    // Room membership & authorization validation
-    const dbClient = getSupabaseServerAdmin() || (isSupabaseConfigured ? supabase : null);
+    // 1. Room & auth service check (fail closed if DB admin client unavailable)
+    const dbClient = getSupabaseServerAdmin();
     if (!dbClient) {
       return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
+    // 2. Mandatory cryptographic caller authentication (fail closed)
+    const callerIdentity = await resolveCallerIdentity(req, body);
+    if (!callerIdentity) {
+      return NextResponse.json(
+        { message: "Authentication required to generate video call token" },
+        { status: 401 }
+      );
+    }
+
+    const verifiedUserId = callerIdentity.userId;
+
+    // Prevent impersonation: if caller supplied a userId, it must match their verified identity
+    if (rawUserId && rawUserId !== verifiedUserId) {
+      return NextResponse.json(
+        { message: "Session mismatch: authenticated user ID does not match token request" },
+        { status: 401 }
+      );
+    }
+
+    if (!/^[a-zA-Z0-9_-]{2,100}$/.test(verifiedUserId)) {
+      return NextResponse.json({ message: "User ID contains invalid characters" }, { status: 400 });
+    }
+
+    // 3. Room authorization validation (include password hash strictly server-side for ticket fingerprint check)
     const { data: room, error } = await dbClient
       .from(DRAWING_ROOM_TABLE)
-      .select("id, isPublic, isPasswordProtected, owner")
+      .select("id, isPublic, isPasswordProtected, owner, password")
       .eq("id", targetRoomId)
       .single();
 
-    if (error || !room) {
+    if (error) {
+      if (isNotFoundDbError(error)) {
+        return NextResponse.json({ message: "Associated room not found" }, { status: 404 });
+      }
+      console.error("Database room lookup error in video token route:", error);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
+    }
+
+    if (!room) {
       return NextResponse.json({ message: "Associated room not found" }, { status: 404 });
     }
 
-    const callerIdentity = await resolveCallerIdentity(req, body);
-    const isOwner = Boolean(callerIdentity && callerIdentity.userId === room.owner);
+    const isOwner = verifiedUserId === room.owner;
+    const accessTicket = extractAccessTicket(req, body);
+    const roomState = {
+      isPublic: Boolean(room.isPublic),
+      isPasswordProtected: Boolean(room.isPasswordProtected),
+      password: room.password,
+    };
+    const hasValidTicket = Boolean(
+      accessTicket &&
+        verifyRoomAccessTicket(accessTicket, targetRoomId, verifiedUserId, roomState)
+    );
 
-    // Private Room Check: non-owner must present valid signed access ticket
-    if (!room.isPublic && !isOwner) {
-      const isAuthorized = accessTicket && verifyRoomAccessTicket(accessTicket, targetRoomId);
-      if (!isAuthorized) {
-        return NextResponse.json(
-          { message: "Access restricted: you do not have permission to join video call in this private room" },
-          { status: 403 }
-        );
-      }
+    if (!room.isPublic && !isOwner && !hasValidTicket) {
+      return NextResponse.json(
+        { message: "Access restricted: you do not have permission to join video call in this private room" },
+        { status: 403 }
+      );
     }
 
-    // Password-Protected Room Check: non-owner must present validated access ticket
-    if (room.isPasswordProtected && !isOwner) {
-      const isAuthorized = accessTicket && verifyRoomAccessTicket(accessTicket, targetRoomId);
-      if (!isAuthorized) {
-        return NextResponse.json(
-          { message: "Password verification required: unlock room to access video calling" },
-          { status: 403 }
-        );
-      }
-    }
-
-    // Authenticated user session validation if a registered UUID is supplied
-    if (UUID_REGEX.test(cleanUserId)) {
-      const authHeader = req.headers.get("authorization");
-      const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.substring(7) : null;
-      if (bearerToken) {
-        const adminClient = getSupabaseServerAdmin();
-        if (adminClient) {
-          const { data: authData, error: authErr } = await adminClient.auth.getUser(bearerToken);
-          if (authErr || !authData?.user || authData.user.id !== cleanUserId) {
-            return NextResponse.json(
-              { message: "Session mismatch: authenticated user ID does not match token request" },
-              { status: 401 }
-            );
-          }
-        }
-      }
+    if (room.isPasswordProtected && !isOwner && !hasValidTicket) {
+      return NextResponse.json(
+        { message: "Password verification required: unlock room to access video calling" },
+        { status: 403 }
+      );
     }
 
     const apiKey =
@@ -153,39 +164,51 @@ export async function POST(req: NextRequest) {
       process.env.NEXT_PUBLIC_STREAM_CHAT_API_KEY;
     const secretKey = process.env.STREAM_CHAT_SECRET_KEY;
 
-    const hasKeys =
+    const hasApiKey = Boolean(
       apiKey &&
-      apiKey.length > 5 &&
-      !apiKey.includes("placeholder");
+        apiKey.length > 5 &&
+        !apiKey.includes("placeholder")
+    );
 
-    if (!hasKeys) {
+    if (!hasApiKey) {
       return NextResponse.json({
         message: "Stream credentials not configured, operating in preview mode",
         token: null,
-        username: cleanUserId,
+        username: verifiedUserId,
         isConfigured: false,
       });
     }
 
-    let token: string;
-    if (secretKey && !secretKey.includes("placeholder")) {
-      token = generateStreamJwtToken(secretKey, cleanUserId);
-    } else {
-      const chatClient = StreamChat.getInstance(apiKey);
-      token = chatClient.devToken(cleanUserId);
+    // Never fall back to insecure devToken() — fail closed if secret is missing
+    if (!secretKey || secretKey.includes("placeholder")) {
+      return NextResponse.json(
+        { message: "Stream secret key is not configured on the server" },
+        { status: 503 }
+      );
     }
+
+    const token = generateStreamJwtToken(secretKey, verifiedUserId);
 
     return NextResponse.json({
       message: "Token generated successfully",
       token,
-      username: cleanUserId,
+      username: verifiedUserId,
       isConfigured: true,
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return NextResponse.json(
-      { message: "An error occurred while processing the request: " + message },
-      { status: 500 }
-    );
+    if (error instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    if (error instanceof AuthServiceUnavailableError) {
+      return NextResponse.json(
+        { message: "Authentication service unavailable" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in generate-user-video-instance:", error);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }

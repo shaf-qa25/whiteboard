@@ -53,6 +53,7 @@ export default function DashboardPage() {
             }
 
             const updatedSession: AppUserSession = {
+              ...currentSession,
               user: {
                 ...currentSession.user,
                 user_metadata: {

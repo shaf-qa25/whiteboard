@@ -71,14 +71,22 @@ function DrawingRoomContent(props: PageProps) {
         if (isCancelled) return;
         setSession(userSession);
 
-        const { room: currentRoom, isPrivateForbidden: forbidden } = await fetchDrawingRoomById(
+        const {
+          room: currentRoom,
+          isPrivateForbidden: forbidden,
+          isPasswordProtected: privateRoomNeedsPassword,
+        } = await fetchDrawingRoomById(
           roomId,
           userSession.user.id
         );
 
         if (forbidden) {
           if (!isCancelled) {
-            setIsPrivateForbidden(true);
+            if (privateRoomNeedsPassword) {
+              setIsLocked(true);
+            } else {
+              setIsPrivateForbidden(true);
+            }
             setIsLoading(false);
           }
           return;
@@ -141,11 +149,25 @@ function DrawingRoomContent(props: PageProps) {
       );
 
       if (res.success) {
+        const issuedTicket = res.accessTicket || undefined;
         if (res.accessTicket) {
           setAccessTicket(res.accessTicket);
         }
-        if (res.drawing && room) {
-          setRoom({ ...room, drawing: res.drawing });
+
+        if (room) {
+          setRoom({ ...room, drawing: res.drawing ?? room.drawing });
+        } else {
+          // For password-protected private rooms, fetch full room metadata using the newly issued ticket
+          const unlocked = await fetchDrawingRoomById(roomId, session?.user?.id, issuedTicket);
+          if (unlocked.room) {
+            setRoom(unlocked.room);
+            if (unlocked.room.owner) {
+              const ownerProfile = await fetchUserById(unlocked.room.owner);
+              if (ownerProfile?.user) {
+                setOwner(ownerProfile.user);
+              }
+            }
+          }
         }
         setIsLocked(false);
       } else {

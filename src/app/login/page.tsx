@@ -4,6 +4,7 @@ import React, { useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
+import { getSafeRedirectTarget } from "@/lib/redirectSecurity";
 import { createGuestSession } from "@/services/user.service";
 import { 
   Sparkles, 
@@ -31,7 +32,7 @@ const AVATAR_COLORS = [
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectTarget = searchParams?.get("redirect") || "/dashboard";
+  const redirectTarget = getSafeRedirectTarget(searchParams?.get("redirect"));
 
   const [emailAddress, setEmailAddress] = useState("");
   const [guestName, setGuestName] = useState("");
@@ -77,11 +78,20 @@ function LoginForm() {
     }
   };
 
-  // Instant Guest Access (Zero setup, server-signed cryptographic token)
-  const handleInstantGuestLogin = (e: React.FormEvent) => {
+  // Instant Guest Access (awaits server-signed cryptographic token before redirecting)
+  const handleInstantGuestLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    createGuestSession(guestName || undefined, selectedColor);
-    router.push(redirectTarget);
+    setIsLoading(true);
+    setErrorMsg(null);
+    try {
+      await createGuestSession(guestName || undefined, selectedColor);
+      router.push(redirectTarget);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Could not start guest session";
+      setErrorMsg(message);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -180,10 +190,11 @@ function LoginForm() {
 
               <button
                 type="submit"
-                className="w-full rounded-lg bg-[#171717] px-4 py-2.5 text-xs font-semibold text-[#fffefb] hover:bg-[#2b2b2b] active:scale-98 transition-all flex items-center justify-center gap-2 cursor-pointer mt-2 shadow-xs"
+                disabled={isLoading}
+                className="w-full rounded-lg bg-[#171717] px-4 py-2.5 text-xs font-semibold text-[#fffefb] hover:bg-[#2b2b2b] active:scale-98 transition-all flex items-center justify-center gap-2 cursor-pointer mt-2 shadow-xs disabled:opacity-50"
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#d95b35]" />
-                <span>Launch Workspace Now</span>
+                <span>{isLoading ? "Starting session..." : "Launch Workspace Now"}</span>
               </button>
             </form>
 

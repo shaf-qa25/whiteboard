@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { generateGuestSessionToken } from "@/lib/passwordSecurity";
+import { generateGuestSessionToken, TicketSecretConfigError } from "@/lib/passwordSecurity";
 
 export async function POST(req: NextRequest) {
   try {
@@ -48,7 +48,13 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(userSession);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal error";
-    return NextResponse.json({ message }, { status: 500 });
+    if (err instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in guest-session:", err);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }

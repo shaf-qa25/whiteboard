@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseServerAdmin } from "@/lib/supabaseServerAdmin";
-import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
-import { verifyRoomAccessTicket } from "@/lib/passwordSecurity";
-import { resolveCallerIdentity } from "@/lib/serverAuth";
+import {
+  verifyRoomAccessTicket,
+  TicketSecretConfigError,
+} from "@/lib/passwordSecurity";
+import {
+  AuthServiceUnavailableError,
+  extractAccessTicket,
+  isNotFoundDbError,
+  isValidRoomUuid,
+  resolveCallerIdentity,
+} from "@/lib/serverAuth";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
 
@@ -13,33 +21,51 @@ interface RouteContext {
 export async function GET(req: NextRequest, context: RouteContext) {
   try {
     const { roomId } = await context.params;
-    if (!roomId) {
-      return NextResponse.json({ message: "Room ID is required" }, { status: 400 });
+    if (!isValidRoomUuid(roomId)) {
+      return NextResponse.json({ message: "Valid room UUID is required" }, { status: 400 });
     }
 
-    const { searchParams } = new URL(req.url);
-    const accessTicket = searchParams.get("ticket") || req.headers.get("x-access-ticket") || "";
+    const accessTicket = extractAccessTicket(req);
 
-    const dbClient = getSupabaseServerAdmin() || (isSupabaseConfigured ? supabase : null);
+    // Fail closed: require server admin client for authoritative privacy checks
+    const dbClient = getSupabaseServerAdmin();
     if (!dbClient) {
-      return NextResponse.json({ message: "Database not configured" }, { status: 503 });
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
-    // Fetch room from database
+    // Select `password` strictly server-side to validate room-state ticket fingerprint; strip before response
     const { data, error } = await dbClient
       .from(DRAWING_ROOM_TABLE)
-      .select("id, name, owner, isPublic, isPasswordProtected, created_at, updated_at, drawing")
+      .select("id, name, owner, isPublic, isPasswordProtected, password, created_at, updated_at, drawing")
       .eq("id", roomId)
       .single();
 
-    if (error || !data) {
+    if (error) {
+      if (isNotFoundDbError(error)) {
+        return NextResponse.json({ message: "Room not found" }, { status: 404 });
+      }
+      console.error("Database room lookup error in GET /api/room/[roomId]:", error);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
+    }
+
+    if (!data) {
       return NextResponse.json({ message: "Room not found" }, { status: 404 });
     }
 
-    // Cryptographically verified identity (never trusts client string alone)
+    const { password: passwordHash, ...safeRoom } = data;
+    const roomState = {
+      isPublic: Boolean(data.isPublic),
+      isPasswordProtected: Boolean(data.isPasswordProtected),
+      password: passwordHash,
+    };
+
     const callerIdentity = await resolveCallerIdentity(req);
     const isOwner = Boolean(callerIdentity && callerIdentity.userId === data.owner);
-    const hasValidTicket = Boolean(accessTicket && verifyRoomAccessTicket(accessTicket, roomId));
+    const hasValidTicket = Boolean(
+      callerIdentity &&
+        accessTicket &&
+        verifyRoomAccessTicket(accessTicket, roomId, callerIdentity.userId, roomState)
+    );
 
     // Case 1: Private Room
     if (!data.isPublic) {
@@ -48,64 +74,81 @@ export async function GET(req: NextRequest, context: RouteContext) {
           {
             message: "Access denied. This is a private whiteboard room accessible only to the host or invited guests.",
             isPrivate: true,
+            ...(data.isPasswordProtected ? { isPasswordProtected: true } : {}),
           },
           { status: 403 }
         );
       }
 
-      // Authorized owner or ticket holder
-      return NextResponse.json({ room: data });
+      return NextResponse.json({ room: safeRoom });
     }
 
     // Case 2: Public Room with Password Protection
     if (data.isPasswordProtected) {
       if (isOwner || hasValidTicket) {
-        return NextResponse.json({ room: data });
+        return NextResponse.json({ room: safeRoom });
       }
 
-      // Withhold drawing payload until password verification succeeds
       return NextResponse.json({
         room: {
-          ...data,
+          ...safeRoom,
           drawing: null,
         },
       });
     }
 
     // Case 3: Standard Open Public Room
-    return NextResponse.json({ room: data });
+    return NextResponse.json({ room: safeRoom });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal error";
-    return NextResponse.json({ message }, { status: 500 });
+    if (err instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    if (err instanceof AuthServiceUnavailableError) {
+      return NextResponse.json(
+        { message: "Authentication service unavailable" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in GET /api/room/[roomId]:", err);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }
 
 export async function DELETE(req: NextRequest, context: RouteContext) {
   try {
     const { roomId } = await context.params;
-    if (!roomId) {
-      return NextResponse.json({ message: "Room ID is required" }, { status: 400 });
+    if (!isValidRoomUuid(roomId)) {
+      return NextResponse.json({ message: "Valid room UUID is required" }, { status: 400 });
     }
 
-    const body = await req.json().catch(() => ({}));
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
-    const dbClient = getSupabaseServerAdmin() || (isSupabaseConfigured ? supabase : null);
+    const dbClient = getSupabaseServerAdmin();
     if (!dbClient) {
-      return NextResponse.json({ message: "Database not configured" }, { status: 503 });
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
-    // 1. Fetch room owner
     const { data: room, error: fetchErr } = await dbClient
       .from(DRAWING_ROOM_TABLE)
       .select("id, owner")
       .eq("id", roomId)
       .single();
 
-    if (fetchErr || !room) {
+    if (fetchErr) {
+      if (isNotFoundDbError(fetchErr)) {
+        return NextResponse.json({ message: "Room not found" }, { status: 404 });
+      }
+      console.error("Database room lookup error in DELETE /api/room/[roomId]:", fetchErr);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
+    }
+
+    if (!room) {
       return NextResponse.json({ message: "Room not found" }, { status: 404 });
     }
 
-    // 2. Strict ownership check
     if (room.owner === "system") {
       return NextResponse.json(
         { message: "Forbidden. Default system rooms cannot be deleted." },
@@ -113,7 +156,6 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
       );
     }
 
-    // Cryptographically verified identity required to delete room
     const callerIdentity = await resolveCallerIdentity(req, body);
     if (!callerIdentity || callerIdentity.userId !== room.owner) {
       return NextResponse.json(
@@ -122,19 +164,31 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
       );
     }
 
-    // 3. Delete room
     const { error: delErr } = await dbClient
       .from(DRAWING_ROOM_TABLE)
       .delete()
       .eq("id", roomId);
 
     if (delErr) {
-      return NextResponse.json({ message: "Failed to delete room: " + delErr.message }, { status: 500 });
+      console.error("Database room delete error:", delErr);
+      return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
     return NextResponse.json({ success: true, message: "Room deleted successfully" });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal error";
-    return NextResponse.json({ message }, { status: 500 });
+    if (err instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    if (err instanceof AuthServiceUnavailableError) {
+      return NextResponse.json(
+        { message: "Authentication service unavailable" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in DELETE /api/room/[roomId]:", err);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }

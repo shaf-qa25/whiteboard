@@ -1,0 +1,1008 @@
+import { test, describe, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import Module from "node:module";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const distDir = process.env.P0_TEST_DIST;
+if (!distDir) {
+  throw new Error("P0_TEST_DIST env var must point to compiled test output directory");
+}
+
+// Track mock Supabase state and fault injections per test
+let mockDbClient = null;
+const mockState = {
+  rooms: new Map(),
+  authUsers: new Map(),
+  authThrow: false,
+  authServerError: false,
+  selectError: null,
+  insertError: null,
+  insertEmpty: false,
+  updateError: null,
+  deleteError: null,
+  lastInsert: null,
+  lastUpdate: null,
+  deletedIds: [],
+};
+
+function createMockAdminClient() {
+  return {
+    auth: {
+      async getUser(token) {
+        if (mockState.authThrow) {
+          throw new Error("ECONNRESET auth upstream down");
+        }
+        if (mockState.authServerError) {
+          const err = new Error("Auth service 503");
+          err.status = 503;
+          return { data: { user: null }, error: err };
+        }
+        const user = mockState.authUsers.get(token);
+        if (!user) return { data: { user: null }, error: new Error("Invalid token") };
+        return { data: { user }, error: null };
+      },
+    },
+    from(table) {
+      assert.equal(table, "drawing-rooms");
+      return {
+        select() {
+          return {
+            eq(col, val) {
+              return {
+                async single() {
+                  if (mockState.selectError) {
+                    return { data: null, error: mockState.selectError };
+                  }
+                  if (col === "id") {
+                    const room = mockState.rooms.get(val);
+                    if (!room) {
+                      return { data: null, error: { code: "PGRST116", message: "No rows found" } };
+                    }
+                    return { data: { ...room }, error: null };
+                  }
+                  return { data: null, error: { code: "42703", message: "Unsupported filter" } };
+                },
+              };
+            },
+          };
+        },
+        insert(payload) {
+          if (mockState.insertError) {
+            return {
+              select() {
+                return Promise.resolve({ data: null, error: mockState.insertError });
+              },
+            };
+          }
+          if (mockState.insertEmpty) {
+            return {
+              select() {
+                return Promise.resolve({ data: [], error: null });
+              },
+            };
+          }
+          mockState.lastInsert = payload;
+          mockState.rooms.set(payload.id, { ...payload });
+          return {
+            select() {
+              const { password: _pw, ...safe } = payload;
+              void _pw;
+              return Promise.resolve({ data: [safe], error: null });
+            },
+          };
+        },
+        update(patch) {
+          return {
+            async eq(col, val) {
+              if (mockState.updateError) {
+                return { error: mockState.updateError };
+              }
+              if (col === "id" && mockState.rooms.has(val)) {
+                mockState.lastUpdate = { id: val, patch };
+                mockState.rooms.set(val, { ...mockState.rooms.get(val), ...patch });
+                return { error: null };
+              }
+              return { error: { code: "PGRST116", message: "Not found" } };
+            },
+          };
+        },
+        delete() {
+          return {
+            async eq(col, val) {
+              if (mockState.deleteError) {
+                return { error: mockState.deleteError };
+              }
+              if (col === "id" && mockState.rooms.has(val)) {
+                mockState.deletedIds.push(val);
+                mockState.rooms.delete(val);
+                return { error: null };
+              }
+              return { error: { code: "PGRST116", message: "Not found" } };
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+// Intercept `server-only`, path aliases (@/*), and supabaseServerAdmin for isolated route tests
+const originalResolve = Module._resolveFilename;
+Module._resolveFilename = function (request, parent, isMain, options) {
+  if (request === "server-only") {
+    return "__mock_server_only__";
+  }
+  if (request === "@/lib/supabaseServerAdmin" || request.endsWith("supabaseServerAdmin")) {
+    return "__mock_supabase_admin__";
+  }
+  if (request.startsWith("@/")) {
+    const rel = request.slice(2);
+    return originalResolve.call(this, path.join(distDir, rel), parent, isMain, options);
+  }
+  return originalResolve.call(this, request, parent, isMain, options);
+};
+
+require.cache["__mock_server_only__"] = {
+  id: "__mock_server_only__",
+  filename: "__mock_server_only__",
+  loaded: true,
+  exports: {},
+};
+
+require.cache["__mock_supabase_admin__"] = {
+  id: "__mock_supabase_admin__",
+  filename: "__mock_supabase_admin__",
+  loaded: true,
+  exports: {
+    getSupabaseServerAdmin: () => mockDbClient,
+  },
+};
+
+const { NextRequest } = require("next/server");
+const pw = require(path.join(distDir, "lib/passwordSecurity.js"));
+const { getSafeRedirectTarget } = require(path.join(distDir, "lib/redirectSecurity.js"));
+const guestSessionRoute = require(path.join(distDir, "app/api/auth/guest-session/route.js"));
+const verifyPasswordRoute = require(path.join(distDir, "app/api/room/verify-password/route.js"));
+const createRoomRoute = require(path.join(distDir, "app/api/room/create/route.js"));
+const videoTokenRoute = require(path.join(distDir, "app/api/generate-user-video-instance/route.js"));
+const roomRoute = require(path.join(distDir, "app/api/room/[roomId]/route.js"));
+const drawingRoute = require(path.join(distDir, "app/api/room/[roomId]/drawing/route.js"));
+
+const VALID_SECRET = "9f8e7d6c5b4a39281706f5e4d3c2b1a09876543210fedcba1234567890abcdef";
+const STREAM_SECRET = "s1t2r3e4a5m6_7s8e9c0r1e2t3_4k5e6y7_8f9o0r1_2t3e4s5t6_7a8b9c0d";
+const ROOM_PUBLIC = "11111111-1111-4111-8111-111111111111";
+const ROOM_PRIVATE = "22222222-2222-4222-8222-222222222222";
+const ROOM_PW_PUBLIC = "33333333-3333-4333-8333-333333333333";
+const ROOM_PW_PRIVATE = "55555555-5555-4555-8555-555555555555";
+const ROOM_SYSTEM = "44444444-4444-4444-8444-444444444444";
+const ALICE_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const BOB_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+function makeReq(url, { method = "GET", headers = {}, body } = {}) {
+  return new NextRequest(url, {
+    method,
+    headers: {
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      ...headers,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
+let savedEnv;
+let pwHash;
+beforeEach(async () => {
+  savedEnv = { ...process.env };
+  process.env.NODE_ENV = "production";
+  process.env.AUTH_TICKET_SECRET = VALID_SECRET;
+  process.env.STREAM_CHAT_API_KEY = "valid_stream_api_key_12345";
+  process.env.STREAM_CHAT_SECRET_KEY = STREAM_SECRET;
+
+  mockState.rooms.clear();
+  mockState.authUsers.clear();
+  mockState.authThrow = false;
+  mockState.authServerError = false;
+  mockState.selectError = null;
+  mockState.insertError = null;
+  mockState.insertEmpty = false;
+  mockState.updateError = null;
+  mockState.deleteError = null;
+  mockState.lastInsert = null;
+  mockState.lastUpdate = null;
+  mockState.deletedIds = [];
+  mockDbClient = createMockAdminClient();
+
+  pwHash = await pw.hashRoomPassword("secret1234");
+
+  mockState.authUsers.set("alice-bearer", { id: ALICE_UUID });
+  mockState.authUsers.set("bob-bearer", { id: BOB_UUID });
+
+  mockState.rooms.set(ROOM_PUBLIC, {
+    id: ROOM_PUBLIC,
+    name: "Public Board",
+    owner: ALICE_UUID,
+    isPublic: true,
+    isPasswordProtected: false,
+    password: null,
+    drawing: '[{"id":"el1"}]',
+  });
+  mockState.rooms.set(ROOM_PRIVATE, {
+    id: ROOM_PRIVATE,
+    name: "Private Board",
+    owner: ALICE_UUID,
+    isPublic: false,
+    isPasswordProtected: false,
+    password: null,
+    drawing: '[{"id":"secret-drawing"}]',
+  });
+  mockState.rooms.set(ROOM_PW_PUBLIC, {
+    id: ROOM_PW_PUBLIC,
+    name: "Password Board",
+    owner: ALICE_UUID,
+    isPublic: true,
+    isPasswordProtected: true,
+    password: pwHash,
+    drawing: '[{"id":"pw-drawing"}]',
+  });
+  mockState.rooms.set(ROOM_PW_PRIVATE, {
+    id: ROOM_PW_PRIVATE,
+    name: "Private Password Board",
+    owner: ALICE_UUID,
+    isPublic: false,
+    isPasswordProtected: true,
+    password: pwHash,
+    drawing: '[{"id":"priv-pw-drawing"}]',
+  });
+  mockState.rooms.set(ROOM_SYSTEM, {
+    id: ROOM_SYSTEM,
+    name: "System Board",
+    owner: "system",
+    isPublic: true,
+    isPasswordProtected: false,
+    password: null,
+    drawing: null,
+  });
+});
+
+afterEach(() => {
+  for (const key of Object.keys(process.env)) {
+    if (!(key in savedEnv)) delete process.env[key];
+  }
+  Object.assign(process.env, savedEnv);
+});
+
+describe("C-2 & H-1: passwordSecurity secret, entropy & state-bound HMAC", () => {
+  const openState = { isPublic: true, isPasswordProtected: false, password: null };
+
+  test("rejects missing, short, .env.example placeholder, and low-entropy secrets in production", () => {
+    delete process.env.AUTH_TICKET_SECRET;
+    process.env.STREAM_CHAT_SECRET_KEY = STREAM_SECRET;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = crypto.randomBytes(32).toString("hex");
+    assert.throws(
+      () => pw.generateRoomAccessTicket(ROOM_PUBLIC, ALICE_UUID, openState),
+      pw.TicketSecretConfigError
+    );
+    assert.throws(
+      () => pw.generateGuestSessionToken("guest_abcd1234"),
+      pw.TicketSecretConfigError
+    );
+
+    const weakSecrets = [
+      "short-secret",
+      "replace-with-at-least-32-random-bytes-hex-secret",
+      "your-placeholder-secret-that-is-longer-than-32-chars",
+      "a".repeat(64),
+      "abcd".repeat(16),
+      "1234567890".repeat(5),
+      "changeme-changeme-changeme-changeme-123456",
+      "collabboard_room_auth_secret_key_extra_padding_99",
+    ];
+    for (const weak of weakSecrets) {
+      assert.equal(pw.isStrongTicketSecret(weak), false, `Expected weak secret rejected: ${weak}`);
+      process.env.AUTH_TICKET_SECRET = weak;
+      assert.throws(
+        () => pw.generateRoomAccessTicket(ROOM_PUBLIC, ALICE_UUID, openState),
+        pw.TicketSecretConfigError
+      );
+    }
+
+    assert.equal(pw.isStrongTicketSecret(crypto.randomBytes(32).toString("hex")), true);
+  });
+
+  test("uses stable per-process ephemeral CSPRNG secret in non-production dev", () => {
+    process.env.NODE_ENV = "development";
+    delete process.env.AUTH_TICKET_SECRET;
+    const t1 = pw.generateGuestSessionToken("guest_dev01");
+    const verified = pw.verifyGuestSessionToken(t1);
+    assert.equal(verified?.guestId, "guest_dev01");
+  });
+
+  test("invalidates room access ticket immediately when privacy, lock flag, or password changes", () => {
+    const pwState = { isPublic: true, isPasswordProtected: true, password: pwHash };
+    const ticket = pw.generateRoomAccessTicket(ROOM_PW_PUBLIC, BOB_UUID, pwState);
+
+    assert.equal(pw.verifyRoomAccessTicket(ticket, ROOM_PW_PUBLIC, BOB_UUID, pwState), true);
+    // Toggled to private
+    assert.equal(
+      pw.verifyRoomAccessTicket(ticket, ROOM_PW_PUBLIC, BOB_UUID, {
+        ...pwState,
+        isPublic: false,
+      }),
+      false
+    );
+    // Password protection turned off
+    assert.equal(
+      pw.verifyRoomAccessTicket(ticket, ROOM_PW_PUBLIC, BOB_UUID, {
+        isPublic: true,
+        isPasswordProtected: false,
+        password: null,
+      }),
+      false
+    );
+    // Password hash rotated
+    assert.equal(
+      pw.verifyRoomAccessTicket(ticket, ROOM_PW_PUBLIC, BOB_UUID, {
+        ...pwState,
+        password: "$2b$10$otherhashvalue000000000000000000000000000000000000000",
+      }),
+      false
+    );
+    // Cross-user / cross-room / malformed / tampered / cross-type
+    assert.equal(pw.verifyRoomAccessTicket(ticket, ROOM_PW_PUBLIC, ALICE_UUID, pwState), false);
+    assert.equal(pw.verifyRoomAccessTicket(ticket, ROOM_PRIVATE, BOB_UUID, pwState), false);
+    assert.equal(pw.verifyRoomAccessTicket(ticket + ".extra", ROOM_PW_PUBLIC, BOB_UUID, pwState), false);
+    assert.equal(pw.verifyRoomAccessTicket("onlyonepart", ROOM_PW_PUBLIC, BOB_UUID, pwState), false);
+
+    const guestToken = pw.generateGuestSessionToken("guest_alice123");
+    assert.equal(
+      pw.verifyRoomAccessTicket(guestToken, ROOM_PW_PUBLIC, "guest_alice123", pwState),
+      false
+    );
+    assert.equal(pw.verifyGuestSessionToken(ticket), null);
+  });
+
+  test("rejects expired, missing-exp, and plaintext stored passwords", async () => {
+    const pwState = { isPublic: true, isPasswordProtected: true, password: pwHash };
+    const rs = pw.computeRoomStateFingerprint(pwState);
+
+    const expiredPayload = Buffer.from(
+      JSON.stringify({
+        typ: "room_access",
+        roomId: ROOM_PW_PUBLIC,
+        userId: BOB_UUID,
+        rs,
+        exp: Math.floor(Date.now() / 1000) - 10,
+      })
+    ).toString("base64url");
+    const expiredSig = crypto
+      .createHmac("sha256", VALID_SECRET)
+      .update(`room_access:${expiredPayload}`)
+      .digest("base64url");
+    assert.equal(
+      pw.verifyRoomAccessTicket(`${expiredPayload}.${expiredSig}`, ROOM_PW_PUBLIC, BOB_UUID, pwState),
+      false
+    );
+
+    const noExpPayload = Buffer.from(
+      JSON.stringify({ typ: "room_access", roomId: ROOM_PW_PUBLIC, userId: BOB_UUID, rs })
+    ).toString("base64url");
+    const noExpSig = crypto
+      .createHmac("sha256", VALID_SECRET)
+      .update(`room_access:${noExpPayload}`)
+      .digest("base64url");
+    assert.equal(
+      pw.verifyRoomAccessTicket(`${noExpPayload}.${noExpSig}`, ROOM_PW_PUBLIC, BOB_UUID, pwState),
+      false
+    );
+
+    assert.equal(await pw.verifyRoomPassword("plainpass", "plainpass"), false);
+    assert.equal(await pw.verifyRoomPassword("secret1234", pwHash), true);
+    assert.equal(await pw.verifyRoomPassword("wrong1234", pwHash), false);
+  });
+});
+
+describe("H-3: getSafeRedirectTarget (imported directly)", () => {
+  test("blocks external, protocol-relative, backslash, javascript, and control-char redirects", () => {
+    const blocked = [
+      "//evil.com",
+      "https://evil.com",
+      "/\\evil.com",
+      "javascript:alert(1)",
+      "/dashboard\nLocation: https://evil.com",
+      "",
+      null,
+      undefined,
+    ];
+    for (const input of blocked) {
+      assert.equal(getSafeRedirectTarget(input), "/dashboard", `Should block ${String(input)}`);
+    }
+    assert.equal(getSafeRedirectTarget("/dashboard"), "/dashboard");
+    assert.equal(getSafeRedirectTarget("/room/abc-123?tab=1#top"), "/room/abc-123?tab=1#top");
+  });
+});
+
+describe("guest-session route", () => {
+  test("issues verifiable signed guest token and fails closed with 503 if secret missing", async () => {
+    const okRes = await guestSessionRoute.POST(
+      makeReq("http://localhost/api/auth/guest-session", {
+        method: "POST",
+        body: { preferredName: "Maya", preferredColor: "#d95b35" },
+      })
+    );
+    assert.equal(okRes.status, 200);
+    const okData = await okRes.json();
+    const verified = pw.verifyGuestSessionToken(okData.guestToken);
+    assert.equal(verified?.guestId, okData.user.id);
+    assert.equal(verified?.name, "Maya");
+
+    delete process.env.AUTH_TICKET_SECRET;
+    const failRes = await guestSessionRoute.POST(
+      makeReq("http://localhost/api/auth/guest-session", { method: "POST", body: {} })
+    );
+    assert.equal(failRes.status, 503);
+    const failData = await failRes.json();
+    assert.equal(failData.message, "Server authentication is not properly configured");
+  });
+});
+
+describe("C-1: POST /api/room/verify-password", () => {
+  test("blocks non-owner on private non-password room; allows owner with state-bound ticket", async () => {
+    const nonOwner = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PRIVATE, password: "anything" },
+      })
+    );
+    assert.equal(nonOwner.status, 403);
+    const nonOwnerBody = await nonOwner.json();
+    assert.equal(nonOwnerBody.accessTicket, undefined);
+    assert.equal(nonOwnerBody.drawing, undefined);
+
+    const ownerRes = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { roomId: ROOM_PRIVATE, password: "" },
+      })
+    );
+    assert.equal(ownerRes.status, 200);
+    const ownerBody = await ownerRes.json();
+    assert.equal(
+      pw.verifyRoomAccessTicket(ownerBody.accessTicket, ROOM_PRIVATE, ALICE_UUID, {
+        isPublic: false,
+        isPasswordProtected: false,
+        password: null,
+      }),
+      true
+    );
+  });
+
+  test("does not mint 24h access ticket for public non-password room", async () => {
+    const res = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PUBLIC, password: "" },
+      })
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accessTicket, null);
+  });
+
+  test("handles private + password-protected room, whitespace/oversized password, and rate limit 429", async () => {
+    const whitespace = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.1.1" },
+        body: { roomId: ROOM_PW_PRIVATE, password: "    " },
+      })
+    );
+    assert.equal(whitespace.status, 400);
+
+    const oversized = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.1.1" },
+        body: { roomId: ROOM_PW_PRIVATE, password: "x".repeat(101) },
+      })
+    );
+    assert.equal(oversized.status, 400);
+
+    const ok = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.1.2" },
+        body: { roomId: ROOM_PW_PRIVATE, password: "secret1234" },
+      })
+    );
+    assert.equal(ok.status, 200);
+    const okData = await ok.json();
+    assert.equal(okData.drawing, '[{"id":"priv-pw-drawing"}]');
+    assert.equal(
+      pw.verifyRoomAccessTicket(okData.accessTicket, ROOM_PW_PRIVATE, BOB_UUID, {
+        isPublic: false,
+        isPasswordProtected: true,
+        password: pwHash,
+      }),
+      true
+    );
+
+    // Rate limit triggers 429 after 5 failed attempts
+    for (let i = 0; i < 5; i++) {
+      const bad = await verifyPasswordRoute.POST(
+        makeReq("http://localhost/api/room/verify-password", {
+          method: "POST",
+          headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.1.99" },
+          body: { roomId: ROOM_PW_PRIVATE, password: "wrongpassword" },
+        })
+      );
+      assert.equal(bad.status, 401);
+    }
+    const locked = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.1.99" },
+        body: { roomId: ROOM_PW_PRIVATE, password: "secret1234" },
+      })
+    );
+    assert.equal(locked.status, 429);
+  });
+
+  test("distinguishes DB/Auth 503 outages from genuine 404 and checks missing secret message", async () => {
+    // Missing DB client
+    mockDbClient = null;
+    const noDb = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PW_PUBLIC, password: "secret1234" },
+      })
+    );
+    assert.equal(noDb.status, 503);
+    assert.equal((await noDb.json()).message, "Database service unavailable");
+
+    // DB outage error (non-PGRST116) -> 503, not 404
+    mockDbClient = createMockAdminClient();
+    mockState.selectError = { code: "08006", message: "connection failure" };
+    const dbDown = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PW_PUBLIC, password: "secret1234" },
+      })
+    );
+    assert.equal(dbDown.status, 503);
+    assert.equal((await dbDown.json()).message, "Database service unavailable");
+
+    // Genuine not-found (PGRST116) -> 404
+    mockState.selectError = null;
+    const missing = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: "99999999-9999-4999-8999-999999999999", password: "secret1234" },
+      })
+    );
+    assert.equal(missing.status, 404);
+
+    // Auth service throw -> 503
+    mockState.authThrow = true;
+    const authDown = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PW_PUBLIC, password: "secret1234" },
+      })
+    );
+    assert.equal(authDown.status, 503);
+    assert.equal((await authDown.json()).message, "Authentication service unavailable");
+
+    // Missing AUTH_TICKET_SECRET -> 503 with exact config error message
+    mockState.authThrow = false;
+    delete process.env.AUTH_TICKET_SECRET;
+    const noSecret = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.0.2.5" },
+        body: { roomId: ROOM_PW_PUBLIC, password: "secret1234" },
+      })
+    );
+    assert.equal(noSecret.status, 503);
+    assert.equal((await noSecret.json()).message, "Server authentication is not properly configured");
+  });
+});
+
+describe("C-3: POST /api/room/create", () => {
+  test("rejects unauth, spoofing, whitespace/short/oversized passwords, and handles DB faults", async () => {
+    const unauth = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        body: { name: "Spoofed", userId: ALICE_UUID },
+      })
+    );
+    assert.equal(unauth.status, 401);
+
+    const guestToken = pw.generateGuestSessionToken("guest_legit01");
+    const spoof = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Spoofed", userId: ALICE_UUID },
+      })
+    );
+    assert.equal(spoof.status, 401);
+
+    const whitespacePw = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Board", password: "    " },
+      })
+    );
+    assert.equal(whitespacePw.status, 400);
+
+    const shortPw = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Board", password: "abc" },
+      })
+    );
+    assert.equal(shortPw.status, 400);
+
+    mockState.insertError = { code: "57014", message: "sensitive internal pg detail" };
+    const dbFail = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Board" },
+      })
+    );
+    assert.equal(dbFail.status, 503);
+    assert.equal((await dbFail.json()).message, "Database service unavailable");
+
+    mockState.insertError = null;
+    mockState.insertEmpty = true;
+    const emptyInsert = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Board" },
+      })
+    );
+    assert.equal(emptyInsert.status, 500);
+
+    mockDbClient = null;
+    const noDb = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Board" },
+      })
+    );
+    assert.equal(noDb.status, 503);
+  });
+
+  test("allows authenticated Supabase user and guest to create rooms with verified owner", async () => {
+    const aliceRes = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { name: "Alice Board", isPublic: false, password: "strongpass" },
+      })
+    );
+    assert.equal(aliceRes.status, 200);
+    const aliceData = await aliceRes.json();
+    assert.equal(aliceData.room.owner, ALICE_UUID);
+    assert.equal(aliceData.room.isPasswordProtected, true);
+    assert.equal(aliceData.room.password, undefined);
+
+    const guestToken = pw.generateGuestSessionToken("guest_legit01");
+    const guestRes = await createRoomRoute.POST(
+      makeReq("http://localhost/api/room/create", {
+        method: "POST",
+        headers: { "x-guest-token": guestToken },
+        body: { name: "Guest Board", isPublic: false },
+      })
+    );
+    assert.equal(guestRes.status, 200);
+    assert.equal((await guestRes.json()).room.owner, "guest_legit01");
+  });
+});
+
+describe("C-4: POST /api/generate-user-video-instance", () => {
+  test("verifies Stream JWT signature, alg, user_id, and exact 12-hour TTL", async () => {
+    const bobTicket = pw.generateRoomAccessTicket(ROOM_PW_PRIVATE, BOB_UUID, {
+      isPublic: false,
+      isPasswordProtected: true,
+      password: pwHash,
+    });
+    const res = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer bob-bearer",
+          "x-access-ticket": bobTicket,
+        },
+        body: { roomId: ROOM_PW_PRIVATE },
+      })
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.username, BOB_UUID);
+    assert.equal(data.isConfigured, true);
+
+    const parts = data.token.split(".");
+    assert.equal(parts.length, 3);
+    const [hdrB64, payloadB64, sigB64] = parts;
+    const expectedSig = crypto
+      .createHmac("sha256", STREAM_SECRET)
+      .update(`${hdrB64}.${payloadB64}`)
+      .digest("base64url");
+    assert.equal(sigB64, expectedSig);
+
+    const header = JSON.parse(Buffer.from(hdrB64, "base64url").toString("utf-8"));
+    const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8"));
+    assert.equal(header.alg, "HS256");
+    assert.equal(payload.user_id, BOB_UUID);
+    assert.equal(payload.exp - payload.iat, 12 * 60 * 60);
+  });
+
+  test("rejects impersonation, stolen tickets, stale room-state tickets, missing Stream secret, and DB outage", async () => {
+    const unauth = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        body: { userId: ALICE_UUID, roomId: ROOM_PUBLIC },
+      })
+    );
+    assert.equal(unauth.status, 401);
+
+    const mismatch = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { userId: ALICE_UUID, roomId: ROOM_PUBLIC },
+      })
+    );
+    assert.equal(mismatch.status, 401);
+
+    // Ticket issued before password rotation MUST fail
+    const staleTicket = pw.generateRoomAccessTicket(ROOM_PW_PUBLIC, BOB_UUID, {
+      isPublic: true,
+      isPasswordProtected: true,
+      password: "$2b$10$oldhashvalue00000000000000000000000000000000000000000",
+    });
+    const staleRes = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer bob-bearer",
+          "x-access-ticket": staleTicket,
+        },
+        body: { roomId: ROOM_PW_PUBLIC },
+      })
+    );
+    assert.equal(staleRes.status, 403);
+
+    delete process.env.STREAM_CHAT_SECRET_KEY;
+    const noStreamSecret = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { roomId: ROOM_PUBLIC },
+      })
+    );
+    assert.equal(noStreamSecret.status, 503);
+
+    mockState.selectError = { code: "08006", message: "db timeout" };
+    const dbDown = await videoTokenRoute.POST(
+      makeReq("http://localhost/api/generate-user-video-instance", {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { roomId: ROOM_PUBLIC },
+      })
+    );
+    assert.equal(dbDown.status, 503);
+  });
+});
+
+describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
+  test("ignores matching owner guestToken and matching valid ticket when passed ONLY in URL query string", async () => {
+    const guestToken = pw.generateGuestSessionToken("guest_alice01");
+    mockState.rooms.set(ROOM_PRIVATE, {
+      ...mockState.rooms.get(ROOM_PRIVATE),
+      owner: "guest_alice01",
+    });
+    const queryGuestAttempt = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}?guestToken=${encodeURIComponent(guestToken)}`),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(queryGuestAttempt.status, 403);
+
+    // Matching valid ticket for Bob on private password-protected room passed ONLY in ?ticket=
+    const matchingBobTicket = pw.generateRoomAccessTicket(ROOM_PW_PRIVATE, BOB_UUID, {
+      isPublic: false,
+      isPasswordProtected: true,
+      password: pwHash,
+    });
+    const queryTicketAttempt = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PRIVATE}?ticket=${encodeURIComponent(matchingBobTicket)}`, {
+        headers: { authorization: "Bearer bob-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
+    );
+    assert.equal(queryTicketAttempt.status, 403);
+    const forbiddenBody = await queryTicketAttempt.json();
+    assert.equal(forbiddenBody.isPasswordProtected, true);
+    assert.equal(forbiddenBody.room, undefined);
+
+    // Same matching ticket passed in x-access-ticket header -> 200 & password stripped!
+    const headerTicketAttempt = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PRIVATE}`, {
+        headers: {
+          authorization: "Bearer bob-bearer",
+          "x-access-ticket": matchingBobTicket,
+        },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
+    );
+    assert.equal(headerTicketAttempt.status, 200);
+    const okData = await headerTicketAttempt.json();
+    assert.equal(okData.room.drawing, '[{"id":"priv-pw-drawing"}]');
+    assert.equal(okData.room.password, undefined);
+  });
+
+  test("withholds drawing on public password-protected room without valid current ticket and strips password", async () => {
+    const anonRes = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PUBLIC}`),
+      { params: Promise.resolve({ roomId: ROOM_PW_PUBLIC }) }
+    );
+    assert.equal(anonRes.status, 200);
+    const anonData = await anonRes.json();
+    assert.equal(anonData.room.drawing, null);
+    assert.equal(anonData.room.password, undefined);
+
+    const ownerRes = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PUBLIC}`, {
+        headers: { authorization: "Bearer alice-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PW_PUBLIC }) }
+    );
+    assert.equal(ownerRes.status, 200);
+    const ownerData = await ownerRes.json();
+    assert.equal(ownerData.room.drawing, '[{"id":"pw-drawing"}]');
+    assert.equal(ownerData.room.password, undefined);
+  });
+
+  test("rejects non-Bearer Authorization headers instead of falling back to guest token", async () => {
+    const guestToken = pw.generateGuestSessionToken("guest_alice01");
+    mockState.rooms.set(ROOM_PRIVATE, {
+      ...mockState.rooms.get(ROOM_PRIVATE),
+      owner: "guest_alice01",
+    });
+
+    const invalidBearer = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}`, {
+        headers: {
+          authorization: "Bearer invalid-token",
+          "x-guest-token": guestToken,
+        },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(invalidBearer.status, 403);
+
+    const basicHeader = await roomRoute.GET(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}`, {
+        headers: {
+          authorization: "Basic dXNlcjpwYXNz",
+          "x-guest-token": guestToken,
+        },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(basicHeader.status, 403);
+  });
+
+  test("enforces ownership, system protection, and DB 503 errors on DELETE and /drawing", async () => {
+    const nonOwner = await roomRoute.DELETE(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}`, {
+        method: "DELETE",
+        headers: { authorization: "Bearer bob-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(nonOwner.status, 403);
+
+    const sysDel = await roomRoute.DELETE(
+      makeReq(`http://localhost/api/room/${ROOM_SYSTEM}`, {
+        method: "DELETE",
+        headers: { authorization: "Bearer alice-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_SYSTEM }) }
+    );
+    assert.equal(sysDel.status, 403);
+
+    mockState.deleteError = { code: "08006", message: "db error" };
+    const delFail = await roomRoute.DELETE(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}`, {
+        method: "DELETE",
+        headers: { authorization: "Bearer alice-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(delFail.status, 503);
+
+    mockState.deleteError = null;
+    const ownerDel = await roomRoute.DELETE(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}`, {
+        method: "DELETE",
+        headers: { authorization: "Bearer alice-bearer" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(ownerDel.status, 200);
+
+    // Drawing route: private room + stale ticket + DB error + valid ticket
+    const privUnauth = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        body: { drawing: "[]" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(privUnauth.status, 403);
+
+    const bobPwTicket = pw.generateRoomAccessTicket(ROOM_PW_PRIVATE, BOB_UUID, {
+      isPublic: false,
+      isPasswordProtected: true,
+      password: pwHash,
+    });
+    const okDraw = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer bob-bearer",
+          "x-access-ticket": bobPwTicket,
+        },
+        body: { drawing: '[{"ok":true}]' },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
+    );
+    assert.equal(okDraw.status, 200);
+
+    // Now rotate room password -> old ticket MUST fail!
+    mockState.rooms.set(ROOM_PW_PRIVATE, {
+      ...mockState.rooms.get(ROOM_PW_PRIVATE),
+      password: await pw.hashRoomPassword("rotated-password"),
+    });
+    const rotatedRes = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PW_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer bob-bearer",
+          "x-access-ticket": bobPwTicket,
+        },
+        body: { drawing: '[{"stale":true}]' },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
+    );
+    assert.equal(rotatedRes.status, 403);
+
+    mockState.updateError = { code: "08006", message: "db error" };
+    const updFail = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { drawing: '[{"ok":true}]' },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(updFail.status, 503);
+  });
+});
