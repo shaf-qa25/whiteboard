@@ -1,6 +1,7 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import Module from "node:module";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -18,6 +19,9 @@ const mockState = {
   authUsers: new Map(),
   authThrow: false,
   authServerError: false,
+  adminProfiles: new Map(),
+  getUserByIdThrow: false,
+  getUserByIdServerError: false,
   selectError: null,
   insertError: null,
   insertEmpty: false,
@@ -43,6 +47,25 @@ function createMockAdminClient() {
         const user = mockState.authUsers.get(token);
         if (!user) return { data: { user: null }, error: new Error("Invalid token") };
         return { data: { user }, error: null };
+      },
+      admin: {
+        async getUserById(userId) {
+          if (mockState.getUserByIdThrow) {
+            throw new Error("ECONNRESET admin lookup down");
+          }
+          if (mockState.getUserByIdServerError) {
+            const err = new Error("Admin API 503");
+            err.status = 503;
+            return { data: { user: null }, error: err };
+          }
+          const profile = mockState.adminProfiles.get(userId);
+          if (!profile) {
+            const err = new Error("User not found");
+            err.status = 404;
+            return { data: { user: null }, error: err };
+          }
+          return { data: { user: profile }, error: null };
+        },
       },
     },
     from(table) {
@@ -170,6 +193,23 @@ const createRoomRoute = require(path.join(distDir, "app/api/room/create/route.js
 const videoTokenRoute = require(path.join(distDir, "app/api/generate-user-video-instance/route.js"));
 const roomRoute = require(path.join(distDir, "app/api/room/[roomId]/route.js"));
 const drawingRoute = require(path.join(distDir, "app/api/room/[roomId]/drawing/route.js"));
+const userProfileRoute = require(path.join(distDir, "app/api/user/profile/route.js"));
+
+const VALID_DRAWING_JSON = JSON.stringify([
+  {
+    id: "stroke_1",
+    authorId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    authorName: "Alice",
+    tool: "pen",
+    color: "#171717",
+    size: 4,
+    points: [
+      { x: 10, y: 20 },
+      { x: 30, y: 40 },
+    ],
+    createdAt: 1700000000000,
+  },
+]);
 
 const VALID_SECRET = "9f8e7d6c5b4a39281706f5e4d3c2b1a09876543210fedcba1234567890abcdef";
 const STREAM_SECRET = "s1t2r3e4a5m6_7s8e9c0r1e2t3_4k5e6y7_8f9o0r1_2t3e4s5t6_7a8b9c0d";
@@ -205,6 +245,9 @@ beforeEach(async () => {
   mockState.authUsers.clear();
   mockState.authThrow = false;
   mockState.authServerError = false;
+  mockState.adminProfiles.clear();
+  mockState.getUserByIdThrow = false;
+  mockState.getUserByIdServerError = false;
   mockState.selectError = null;
   mockState.insertError = null;
   mockState.insertEmpty = false;
@@ -297,6 +340,7 @@ describe("C-2 & H-1: passwordSecurity secret, entropy & state-bound HMAC", () =>
       "a".repeat(64),
       "abcd".repeat(16),
       "1234567890".repeat(5),
+      "0123456789abcdef0123456789abcdef",
       "changeme-changeme-changeme-changeme-123456",
       "collabboard_room_auth_secret_key_extra_padding_99",
     ];
@@ -602,8 +646,21 @@ describe("C-1: POST /api/room/verify-password", () => {
     assert.equal(authDown.status, 503);
     assert.equal((await authDown.json()).message, "Authentication service unavailable");
 
-    // Missing AUTH_TICKET_SECRET -> 503 with exact config error message
+    // Auth service 5xx error response -> 503
     mockState.authThrow = false;
+    mockState.authServerError = true;
+    const auth503 = await verifyPasswordRoute.POST(
+      makeReq("http://localhost/api/room/verify-password", {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer" },
+        body: { roomId: ROOM_PW_PUBLIC, password: "secret1234" },
+      })
+    );
+    assert.equal(auth503.status, 503);
+    assert.equal((await auth503.json()).message, "Authentication service unavailable");
+
+    // Missing AUTH_TICKET_SECRET -> 503 with exact config error message
+    mockState.authServerError = false;
     delete process.env.AUTH_TICKET_SECRET;
     const noSecret = await verifyPasswordRoute.POST(
       makeReq("http://localhost/api/room/verify-password", {
@@ -970,7 +1027,7 @@ describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
           authorization: "Bearer bob-bearer",
           "x-access-ticket": bobPwTicket,
         },
-        body: { drawing: '[{"ok":true}]' },
+        body: { drawing: VALID_DRAWING_JSON },
       }),
       { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
     );
@@ -988,7 +1045,7 @@ describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
           authorization: "Bearer bob-bearer",
           "x-access-ticket": bobPwTicket,
         },
-        body: { drawing: '[{"stale":true}]' },
+        body: { drawing: VALID_DRAWING_JSON },
       }),
       { params: Promise.resolve({ roomId: ROOM_PW_PRIVATE }) }
     );
@@ -999,10 +1056,290 @@ describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
       makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
         method: "POST",
         headers: { authorization: "Bearer alice-bearer" },
-        body: { drawing: '[{"ok":true}]' },
+        body: { drawing: VALID_DRAWING_JSON },
       }),
       { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
     );
     assert.equal(updFail.status, 503);
+  });
+});
+
+describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile auth", () => {
+  test("M-1: rejects oversized, external URL, SVG, and malformed drawing payloads; accepts valid vector & PNG", async () => {
+    const oversized = "a".repeat(2 * 1024 * 1024 + 10);
+    const tooBig = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        body: { drawing: oversized },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(tooBig.status, 413);
+
+    const invalidPayloads = [
+      "https://attacker.example/tracking-pixel.png",
+      "data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Pjwvc2NyaXB0Pjwvc3ZnPg==",
+      "javascript:alert(1)",
+      "{not-json",
+      JSON.stringify([{ id: "x", authorId: "a", tool: "evil_tool", color: "#000", size: 4, createdAt: 1 }]),
+      JSON.stringify([{ id: "x", authorId: "a", tool: "pen", color: "url(evil)", size: 4, createdAt: 1 }]),
+      JSON.stringify([{ id: "x", authorId: "a", tool: "pen", color: "#000", size: -5, createdAt: 1 }]),
+      JSON.stringify([{ id: "x", authorId: "a", tool: "pen", color: "#000", size: 4, points: "bad", createdAt: 1 }]),
+    ];
+    for (const payload of invalidPayloads) {
+      const res = await drawingRoute.POST(
+        makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+          method: "POST",
+          body: { drawing: payload },
+        }),
+        { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+      );
+      assert.equal(res.status, 400, `Expected 400 for invalid drawing payload: ${payload.slice(0, 40)}`);
+    }
+
+    const validVector = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        body: { drawing: VALID_DRAWING_JSON },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(validVector.status, 200);
+
+    const validPng = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        body: { drawing: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(validPng.status, 200);
+  });
+
+  test("M-2: sanitizes guest color/name, enforces 16-hex guestId, and rate-limits at 429", async () => {
+    const res = await guestSessionRoute.POST(
+      makeReq("http://localhost/api/auth/guest-session", {
+        method: "POST",
+        headers: { "x-forwarded-for": "10.9.0.1" },
+        body: {
+          preferredName: "  Alice\u0000\u001f_VeryLongDisplayNameThatExceedsLimit  ",
+          preferredColor: "#fff; background:url(evil)",
+        },
+      })
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.match(data.user.id, /^guest_[0-9a-f]{16}$/);
+    assert.match(data.user.user_metadata.userColor, /^#[0-9a-f]{6}$/);
+    assert.ok(!/[\u0000-\u001f\u007f]/.test(data.user.user_metadata.userName));
+    assert.ok(data.user.user_metadata.userName.length <= 30);
+
+    // Rate limit check (30 allowed per 10 min per IP)
+    for (let i = 0; i < 30; i++) {
+      const ok = await guestSessionRoute.POST(
+        makeReq("http://localhost/api/auth/guest-session", {
+          method: "POST",
+          headers: { "x-forwarded-for": "10.9.0.99" },
+          body: {},
+        })
+      );
+      assert.equal(ok.status, 200);
+    }
+    const limited = await guestSessionRoute.POST(
+      makeReq("http://localhost/api/auth/guest-session", {
+        method: "POST",
+        headers: { "x-forwarded-for": "10.9.0.99" },
+        body: {},
+      })
+    );
+    assert.equal(limited.status, 429);
+  });
+
+  test("M-3: /api/user/profile requires auth, validates userId format, and returns 503 on outages", async () => {
+    mockState.adminProfiles.set(ALICE_UUID, {
+      id: ALICE_UUID,
+      email: "alice@secret.example",
+      user_metadata: { userName: "Alice", userColor: "#d95b35" },
+    });
+
+    const unauth = await userProfileRoute.GET(
+      makeReq(`http://localhost/api/user/profile?userId=${ALICE_UUID}`)
+    );
+    assert.equal(unauth.status, 401);
+
+    const badId = await userProfileRoute.GET(
+      makeReq("http://localhost/api/user/profile?userId=../../etc/passwd", {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(badId.status, 400);
+
+    const okUuid = await userProfileRoute.GET(
+      makeReq(`http://localhost/api/user/profile?userId=${ALICE_UUID}`, {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(okUuid.status, 200);
+    const okData = await okUuid.json();
+    assert.equal(okData.user.user_metadata.userName, "Alice");
+    assert.equal(okData.user.email, undefined);
+
+    const okGuest = await userProfileRoute.GET(
+      makeReq("http://localhost/api/user/profile?userId=guest_1234abcd", {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(okGuest.status, 200);
+
+    const okSystem = await userProfileRoute.GET(
+      makeReq("http://localhost/api/user/profile?userId=system", {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(okSystem.status, 200);
+
+    // Unknown UUID returns generic fallback without leaking existence
+    const unknownRes = await userProfileRoute.GET(
+      makeReq("http://localhost/api/user/profile?userId=99999999-9999-4999-8999-999999999999", {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(unknownRes.status, 200);
+    assert.equal((await unknownRes.json()).user.user_metadata.userName, "User_999999");
+
+    // Admin lookup throw & 5xx -> 503
+    mockState.getUserByIdThrow = true;
+    const lookupThrow = await userProfileRoute.GET(
+      makeReq(`http://localhost/api/user/profile?userId=${ALICE_UUID}`, {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(lookupThrow.status, 503);
+
+    mockState.getUserByIdThrow = false;
+    mockState.getUserByIdServerError = true;
+    const lookup503 = await userProfileRoute.GET(
+      makeReq(`http://localhost/api/user/profile?userId=${ALICE_UUID}`, {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(lookup503.status, 503);
+
+    mockState.getUserByIdServerError = false;
+    mockDbClient = null;
+    const noDb = await userProfileRoute.GET(
+      makeReq(`http://localhost/api/user/profile?userId=${ALICE_UUID}`, {
+        headers: { authorization: "Bearer bob-bearer" },
+      })
+    );
+    assert.equal(noDb.status, 503);
+  });
+
+  test("M-1 regression: runs authorization before schema parsing and supports up to 256-char authorName", async () => {
+    // Unauthorized caller sending malformed JSON to a private room MUST get 403 (not 400 from JSON parsing)
+    const unauthBadJson = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        body: { drawing: "{malformed-not-json" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(unauthBadJson.status, 403);
+
+    // Oversized (>2 MB) still short-circuits early with 413 even without auth
+    const unauthTooBig = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        body: { drawing: "x".repeat(2 * 1024 * 1024 + 10) },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(unauthTooBig.status, 413);
+
+    // Authorized owner with 100-char Supabase authorName succeeds (200)
+    const longAuthorDrawing = JSON.stringify([
+      {
+        id: "stroke_long_author",
+        authorId: ALICE_UUID,
+        authorName: "A".repeat(100),
+        tool: "pen",
+        color: "#171717",
+        size: 4,
+        points: [{ x: 1, y: 2 }],
+        createdAt: 1700000000000,
+      },
+    ]);
+    const okLongAuthor = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { drawing: longAuthorDrawing },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(okLongAuthor.status, 200);
+
+    // >256-char authorName is rejected (400)
+    const tooLongAuthorDrawing = JSON.stringify([
+      {
+        id: "stroke_too_long",
+        authorId: ALICE_UUID,
+        authorName: "A".repeat(257),
+        tool: "pen",
+        color: "#171717",
+        size: 4,
+        createdAt: 1700000000000,
+      },
+    ]);
+    const rejectTooLong = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer" },
+        body: { drawing: tooLongAuthorDrawing },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(rejectTooLong.status, 400);
+  });
+
+  test("H-5 SQL regression: migration is atomic and verify_rls.sql resets roles, rolls back, verifies system DELETE, and reports accurate count", () => {
+    const repoRoot = process.cwd();
+    const migrationSql = fs.readFileSync(
+      path.join(repoRoot, "supabase/migrations/20261113_enable_rls.sql"),
+      "utf8"
+    );
+    assert.match(migrationSql, /^BEGIN;/m);
+    assert.match(migrationSql, /^COMMIT;\s*$/m);
+
+    const verifySql = fs.readFileSync(
+      path.join(repoRoot, "supabase/migrations/verify_rls.sql"),
+      "utf8"
+    );
+    assert.match(verifySql, /^BEGIN;/m);
+    assert.match(verifySql, /^ROLLBACK;\s*$/m);
+
+    const anonIdx = verifySql.indexOf("SET LOCAL ROLE anon;");
+    const authIdx = verifySql.indexOf("SET LOCAL ROLE authenticated;");
+    const teardownIdx = verifySql.indexOf("-- STEP 4: TEARDOWN");
+    assert.ok(anonIdx > -1 && authIdx > anonIdx && teardownIdx > authIdx);
+
+    // Must RESET ROLE between Step 2 -> Step 3 and between Step 3 -> Step 4
+    const betweenAnonAndAuth = verifySql.slice(anonIdx, authIdx);
+    const betweenAuthAndTeardown = verifySql.slice(authIdx, teardownIdx);
+    assert.ok(betweenAnonAndAuth.includes("RESET ROLE;"), "Missing RESET ROLE after anon block");
+    assert.ok(betweenAuthAndTeardown.includes("RESET ROLE;"), "Missing RESET ROLE after authenticated block");
+
+    // Must explicitly verify DELETE on system room
+    assert.match(
+      betweenAuthAndTeardown,
+      /DELETE FROM public\."drawing-rooms" WHERE id = '44444444-4444-4444-4444-444444444444'/
+    );
+
+    // Reported assertion count must match exact `[PASS] Test` assertions
+    const passCount = (verifySql.match(/\[PASS\] Test \d+\.\d+/g) || []).length;
+    const reportedMatch = verifySql.match(/ALL (\d+) SECURITY AUDIT CHECKS PASSED/);
+    assert.ok(reportedMatch, "Missing summary assertion count message");
+    assert.equal(Number(reportedMatch[1]), passCount);
+    assert.equal(passCount, 21);
   });
 });

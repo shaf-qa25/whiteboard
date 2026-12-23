@@ -157,11 +157,16 @@ export const signOutUser = async (): Promise<void> => {
   }
 };
 
-// Fetch user profile by ID (calls server profile route)
+// Fetch user profile by ID (calls authenticated server profile route)
 export const fetchUserById = async (userId: string) => {
   if (typeof window !== "undefined") {
     try {
-      const res = await fetch(`/api/user/profile?userId=${encodeURIComponent(userId)}`);
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/user/profile?userId=${encodeURIComponent(userId)}`, {
+        headers: {
+          ...authHeaders,
+        },
+      });
       if (res.ok) {
         const data = await res.json();
         if (data?.user) {
@@ -230,6 +235,11 @@ export const generateUserVideoToken = async (
   roomId?: string,
   accessTicket?: string | null
 ) => {
+  // Skip server token API for local-only demo/legacy rooms (avoids unnecessary 400 errors)
+  if (!roomId || roomId === "demo-room-101" || roomId.startsWith("room_")) {
+    return { token: null, username: userId, isConfigured: false };
+  }
+
   try {
     const authHeaders = await getAuthHeaders();
     const res = await fetch("/api/generate-user-video-instance", {

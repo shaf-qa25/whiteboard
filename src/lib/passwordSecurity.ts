@@ -74,8 +74,8 @@ export function isStrongTicketSecret(secret: string | undefined): secret is stri
     return false;
   }
 
-  // Reject trivial runs (e.g. "aaaaaa...") or short repeating blocks (e.g. "abcdabcd...")
-  if (/(.)\1{4,}/.test(trimmed) || /^(.{1,12})\1+$/.test(trimmed)) {
+  // Reject trivial runs (e.g. "aaaaaa...") or short repeating blocks (up to 16 chars, e.g. repeating hex)
+  if (/(.)\1{4,}/.test(trimmed) || /^(.{1,16})\1+$/.test(trimmed)) {
     return false;
   }
 
