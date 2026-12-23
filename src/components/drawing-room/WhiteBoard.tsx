@@ -7,6 +7,22 @@ import { updateRoomDrawing, DrawingRoom } from "@/services/drawing-room.service"
 import { AppUserSession, registerUserInRegistry } from "@/services/user.service";
 import { DrawingPen } from "./BoardContainer";
 import DrawingMenu from "./DrawingMenu";
+import {
+  canApplyRemoteClear,
+  canApplyRemoteUndoRedo,
+  canClearAllBoardElements,
+  createFallbackUserId,
+  drawMultilineText,
+  flushPendingAutosave,
+  getInitialSyncStatus,
+  getRelativeTextBoxPosition,
+  isCanvasPointerTarget,
+  isEditableKeyboardTarget,
+  isSafeLegacyDrawingImage,
+  resolveCanvasShortcut,
+  restoreClearedElements,
+  softClearElements,
+} from "@/lib/batch4Helpers";
 
 export interface DrawingElement {
   id: string;
@@ -61,12 +77,16 @@ export default function WhiteBoard({
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const lastPanPoint = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
-  // Sync status
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>("connecting");
+  // Sync status (initialized cleanly without synchronous setState in useEffect - B-4)
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    getInitialSyncStatus(isSupabaseConfigured, room.id)
+  );
 
   // Element-based collaborative history (solves multi-user undo conflicts)
   const elementsRef = useRef<DrawingElement[]>([]);
   const redoStackRef = useRef<string[]>([]);
+  const clearUndoStackRef = useRef<string[][]>([]);
+  const undoOrderRef = useRef<Array<{ kind: "element" } | { kind: "clear" }>>([]);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -92,19 +112,39 @@ export default function WhiteBoard({
 
   // Current drawing path
   const isDrawing = useRef<boolean>(false);
+  const isPanningRef = useRef<boolean>(false);
+  const hasActiveCtxSaveRef = useRef<boolean>(false);
   const isSpacePressed = useRef<boolean>(false);
   const strokePoints = useRef<{ x: number; y: number }[]>([]);
   const shapeStart = useRef<{ x: number; y: number } | null>(null);
+  const legacyImageRef = useRef<HTMLImageElement | null>(null);
 
   // Network & persistence refs
   const channelRef = useRef<RealtimeChannel | null>(null);
   const localBroadcastRef = useRef<BroadcastChannel | null>(null);
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const isDirtyRef = useRef<boolean>(false);
   const dprRef = useRef<number>(1);
 
-  const currentUserId = session?.user?.id || "guest_" + Math.random().toString(36).substring(2, 6);
+  // Stable fallback guest ID initialized once outside render (B-3)
+  const [fallbackUserId] = useState<string>(() => createFallbackUserId());
+  const currentUserId = session?.user?.id || fallbackUserId;
   const currentUserName = session?.user?.user_metadata?.userName || "Artist";
   const currentUserColor = session?.user?.user_metadata?.userColor || "#3b82f6";
+
+  const latestSaveContextRef = useRef({
+    roomId: room.id,
+    userId: currentUserId,
+    accessTicket: accessTicket || undefined,
+  });
+
+  useEffect(() => {
+    latestSaveContextRef.current = {
+      roomId: room.id,
+      userId: currentUserId,
+      accessTicket: accessTicket || undefined,
+    };
+  }, [room.id, currentUserId, accessTicket]);
 
   // Register user profile
   useEffect(() => {
@@ -116,7 +156,8 @@ export default function WhiteBoard({
     const hasMyActiveElement = elementsRef.current.some(
       (el) => el.authorId === currentUserId && !el.isDeleted
     );
-    setCanUndo(hasMyActiveElement);
+    const hasUndoableClear = clearUndoStackRef.current.length > 0;
+    setCanUndo(hasMyActiveElement || hasUndoableClear);
     setCanRedo(redoStackRef.current.length > 0);
   }, [currentUserId]);
 
@@ -160,7 +201,15 @@ export default function WhiteBoard({
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    if (el.points && el.points.length > 1) {
+    if (el.points && el.points.length === 1) {
+      // Draw single-tap dot (B-10)
+      const pt = el.points[0];
+      const radius = Math.max(ctx.lineWidth / 2, 1);
+      ctx.fillStyle = el.tool === "eraser" ? "#000000" : el.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, 2 * Math.PI);
+      ctx.fill();
+    } else if (el.points && el.points.length > 1) {
       ctx.beginPath();
       ctx.moveTo(el.points[0].x, el.points[0].y);
       for (let i = 1; i < el.points.length; i++) {
@@ -211,15 +260,16 @@ export default function WhiteBoard({
       );
       ctx.stroke();
     } else if (el.tool === "text" && el.text) {
-      ctx.font = `${Math.max(el.size * 3, 16)}px sans-serif`;
+      const fontSize = Math.max(el.size * 3, 16);
+      ctx.font = `${fontSize}px sans-serif`;
       ctx.fillStyle = el.color;
-      ctx.fillText(el.text, el.startX ?? 0, el.startY ?? 0);
+      drawMultilineText(ctx, el.text, el.startX ?? 0, el.startY ?? 0, fontSize * 1.25);
     }
 
     ctx.restore();
   }, []);
 
-  // Redraw all active elements from scratch
+  // Redraw legacy bitmap (if any) and all active elements from scratch
   const redrawAllElements = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -229,6 +279,17 @@ export default function WhiteBoard({
     const dpr = dprRef.current;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+    // Preserve legacy bitmap snapshot across resizes/video panel toggles (B-10)
+    if (legacyImageRef.current) {
+      ctx.drawImage(
+        legacyImageRef.current,
+        0,
+        0,
+        canvas.width / dpr,
+        canvas.height / dpr
+      );
+    }
+
     for (const el of elementsRef.current) {
       drawElement(ctx, el, dpr);
     }
@@ -236,23 +297,87 @@ export default function WhiteBoard({
     updateUndoRedoState();
   }, [drawElement, updateUndoRedoState]);
 
-  // Optimized debounced autosave: persists compressed vector JSON (97% payload reduction)
+  // Optimized debounced autosave: persists compressed vector JSON and flushes on unmount (B-11)
   const scheduleAutosave = useCallback(() => {
+    isDirtyRef.current = true;
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(async () => {
-      const activeElements = elementsRef.current.filter((el) => !el.isDeleted);
-      const payload = JSON.stringify(activeElements);
-      await updateRoomDrawing(room.id, payload, currentUserId, accessTicket || undefined);
+      saveTimeoutRef.current = null;
+      const ctx = latestSaveContextRef.current;
+      const dirty = isDirtyRef.current;
+      isDirtyRef.current = false;
+      await flushPendingAutosave({
+        isDirty: dirty,
+        elements: elementsRef.current,
+        roomId: ctx.roomId,
+        userId: ctx.userId,
+        accessTicket: ctx.accessTicket,
+        saveDrawing: updateRoomDrawing,
+      });
     }, 800);
-  }, [room.id, currentUserId, accessTicket]);
+  }, []);
 
-  // Collaborative User-Scoped Undo: Only undoes the current user's last action!
+  useEffect(() => {
+    return () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (isDirtyRef.current) {
+        const ctx = latestSaveContextRef.current;
+        isDirtyRef.current = false;
+        void flushPendingAutosave({
+          isDirty: true,
+          elements: elementsRef.current,
+          roomId: ctx.roomId,
+          userId: ctx.userId,
+          accessTicket: ctx.accessTicket,
+          saveDrawing: updateRoomDrawing,
+        });
+      }
+    };
+  }, []);
+
+  // Collaborative User-Scoped Undo (also undoes soft clear batches - B-11)
   const handleUndo = useCallback(() => {
+    const lastOrder = undoOrderRef.current[undoOrderRef.current.length - 1];
+    if (lastOrder?.kind === "clear" && clearUndoStackRef.current.length > 0) {
+      undoOrderRef.current.pop();
+      const clearedIds = clearUndoStackRef.current.pop() || [];
+      const restored = restoreClearedElements(elementsRef.current, clearedIds);
+      if (restored.length > 0) {
+        redrawAllElements();
+        scheduleAutosave();
+        for (const el of restored) {
+          if (el.authorId === currentUserId) {
+            const redoPayload = {
+              type: "element_redo",
+              elementId: el.id,
+              authorId: currentUserId,
+            };
+            channelRef.current?.send({
+              type: "broadcast",
+              event: "redo_action",
+              payload: redoPayload,
+            });
+            localBroadcastRef.current?.postMessage({
+              type: "redo_action",
+              payload: redoPayload,
+            });
+          }
+        }
+        return;
+      }
+    }
+
     // Find the last non-deleted element created by the current user
     for (let i = elementsRef.current.length - 1; i >= 0; i--) {
       const el = elementsRef.current[i];
       if (el.authorId === currentUserId && !el.isDeleted) {
         el.isDeleted = true;
+        if (undoOrderRef.current[undoOrderRef.current.length - 1]?.kind === "element") {
+          undoOrderRef.current.pop();
+        }
         redoStackRef.current.push(el.id);
         redrawAllElements();
         scheduleAutosave();
@@ -271,8 +396,9 @@ export default function WhiteBoard({
     if (redoStackRef.current.length === 0) return;
     const targetId = redoStackRef.current.pop();
     const el = elementsRef.current.find((e) => e.id === targetId);
-    if (el) {
+    if (el && el.authorId === currentUserId) {
       el.isDeleted = false;
+      undoOrderRef.current.push({ kind: "element" });
       redrawAllElements();
       scheduleAutosave();
 
@@ -282,23 +408,40 @@ export default function WhiteBoard({
     }
   }, [currentUserId, redrawAllElements, scheduleAutosave]);
 
-  // Clear Canvas (marks elements as deleted with undo capability)
+  // Clear Canvas: soft-deletes elements with undo capability (B-11) and respects ownership (M-5)
   const handleClearCanvas = useCallback(() => {
-    if (!confirm("Are you sure you want to clear the entire whiteboard?")) return;
-    elementsRef.current = [];
-    redoStackRef.current = [];
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext("2d");
-      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    const clearAll = canClearAllBoardElements(room.owner, currentUserId);
+    const promptMsg = clearAll
+      ? "Are you sure you want to clear the entire whiteboard?"
+      : "Are you sure you want to clear your strokes from this whiteboard?";
+    if (!confirm(promptMsg)) return;
+
+    const clearedIds = softClearElements(elementsRef.current, clearAll, currentUserId);
+    if (clearAll) {
+      legacyImageRef.current = null;
     }
-    updateUndoRedoState();
+
+    if (clearedIds.length > 0) {
+      clearUndoStackRef.current.push(clearedIds);
+      undoOrderRef.current.push({ kind: "clear" });
+      redoStackRef.current = [];
+    }
+
+    redrawAllElements();
     scheduleAutosave();
 
-    const clearPayload = { type: "clear_all", authorId: currentUserId };
-    channelRef.current?.send({ type: "broadcast", event: "clear_board", payload: clearPayload });
-    localBroadcastRef.current?.postMessage({ type: "clear_board", payload: clearPayload });
-  }, [currentUserId, scheduleAutosave, updateUndoRedoState]);
+    if (clearAll) {
+      const clearPayload = { type: "clear_all", authorId: currentUserId };
+      channelRef.current?.send({ type: "broadcast", event: "clear_board", payload: clearPayload });
+      localBroadcastRef.current?.postMessage({ type: "clear_board", payload: clearPayload });
+    } else {
+      for (const elementId of clearedIds) {
+        const undoPayload = { type: "element_undo", elementId, authorId: currentUserId };
+        channelRef.current?.send({ type: "broadcast", event: "undo_action", payload: undoPayload });
+        localBroadcastRef.current?.postMessage({ type: "undo_action", payload: undoPayload });
+      }
+    }
+  }, [room.owner, currentUserId, redrawAllElements, scheduleAutosave]);
 
   // Export Canvas as Crisp PNG
   const handleExportImage = useCallback(() => {
@@ -333,7 +476,6 @@ export default function WhiteBoard({
   useEffect(() => {
     // 1. Supabase Realtime Channel
     if (isSupabaseConfigured && room.id) {
-      setSyncStatus("connecting");
       const chan = supabase.channel(`room_${room.id}`);
       channelRef.current = chan;
 
@@ -371,7 +513,7 @@ export default function WhiteBoard({
         .on("broadcast", { event: "undo_action" }, ({ payload }) => {
           if (payload?.elementId) {
             const el = elementsRef.current.find((e) => e.id === payload.elementId);
-            if (el) {
+            if (canApplyRemoteUndoRedo(el, payload) && el) {
               el.isDeleted = true;
               redrawAllElements();
             }
@@ -380,17 +522,21 @@ export default function WhiteBoard({
         .on("broadcast", { event: "redo_action" }, ({ payload }) => {
           if (payload?.elementId) {
             const el = elementsRef.current.find((e) => e.id === payload.elementId);
-            if (el) {
+            if (canApplyRemoteUndoRedo(el, payload) && el) {
               el.isDeleted = false;
               redrawAllElements();
             }
           }
         })
-        .on("broadcast", { event: "clear_board" }, () => {
-          elementsRef.current = [];
+        .on("broadcast", { event: "clear_board" }, ({ payload }) => {
+          if (!canApplyRemoteClear(room.owner, payload)) return;
+          softClearElements(elementsRef.current, true, room.owner);
+          legacyImageRef.current = null;
           const canvas = canvasRef.current;
-          const ctx = canvas?.getContext("2d");
-          ctx?.clearRect(0, 0, canvas!.width, canvas!.height);
+          if (canvas) {
+            const ctx = canvas.getContext("2d");
+            ctx?.clearRect(0, 0, canvas.width, canvas.height);
+          }
           updateUndoRedoState();
         })
         .subscribe((status) => {
@@ -433,21 +579,25 @@ export default function WhiteBoard({
           }
         } else if (data.type === "undo_action" && data.payload?.elementId) {
           const el = elementsRef.current.find((e) => e.id === data.payload.elementId);
-          if (el) {
+          if (canApplyRemoteUndoRedo(el, data.payload) && el) {
             el.isDeleted = true;
             redrawAllElements();
           }
         } else if (data.type === "redo_action" && data.payload?.elementId) {
           const el = elementsRef.current.find((e) => e.id === data.payload.elementId);
-          if (el) {
+          if (canApplyRemoteUndoRedo(el, data.payload) && el) {
             el.isDeleted = false;
             redrawAllElements();
           }
         } else if (data.type === "clear_board") {
-          elementsRef.current = [];
+          if (!canApplyRemoteClear(room.owner, data.payload)) return;
+          softClearElements(elementsRef.current, true, room.owner);
+          legacyImageRef.current = null;
           const canvas = canvasRef.current;
-          const ctx = canvas?.getContext("2d");
-          ctx?.clearRect(0, 0, canvas!.width, canvas!.height);
+          if (canvas) {
+            const ctx = canvas.getContext("2d");
+            ctx?.clearRect(0, 0, canvas.width, canvas.height);
+          }
           updateUndoRedoState();
         }
       };
@@ -473,14 +623,16 @@ export default function WhiteBoard({
       clearInterval(cleanupInterval);
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
+        channelRef.current = null;
       }
       if (localBroadcastRef.current) {
         localBroadcastRef.current.close();
+        localBroadcastRef.current = null;
       }
     };
-  }, [room.id, currentUserId, drawElement, redrawAllElements, updateUndoRedoState]);
+  }, [room.id, room.owner, currentUserId, drawElement, redrawAllElements, updateUndoRedoState]);
 
-  // Load initial canvas snapshot (handles both JSON vector array and legacy bitmap image)
+  // Load initial canvas snapshot (handles both JSON vector array and safe legacy bitmap data URI)
   useEffect(() => {
     if (!room.drawing) return;
 
@@ -488,26 +640,33 @@ export default function WhiteBoard({
       try {
         const parsed = JSON.parse(room.drawing);
         if (Array.isArray(parsed)) {
+          legacyImageRef.current = null;
           elementsRef.current = parsed;
           redrawAllElements();
           return;
         }
       } catch {
-        // Fallback to bitmap
+        // Fall through to strict legacy data URI validation
       }
     }
 
-    // Legacy Bitmap image fallback
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    // Reject external URLs / SVG / non-image payloads (M-1)
+    if (!isSafeLegacyDrawingImage(room.drawing)) {
+      return;
+    }
 
+    let isCancelled = false;
     const img = new Image();
     img.onload = () => {
-      ctx.drawImage(img, 0, 0, canvas.width / dprRef.current, canvas.height / dprRef.current);
+      if (isCancelled) return;
+      legacyImageRef.current = img;
+      redrawAllElements();
     };
-    img.src = room.drawing;
+    img.src = room.drawing.trim();
+
+    return () => {
+      isCancelled = true;
+    };
   }, [room.drawing, redrawAllElements]);
 
   // Adjust canvas size to parent container with devicePixelRatio scaling
@@ -588,25 +747,47 @@ export default function WhiteBoard({
   }, []);
 
   // Pointer Interaction Handlers
-  const handlePointerDown = (e: React.PointerEvent) => {
-    const isPanMode = drawingPen.tool === "select" || e.button === 1 || isSpacePressed.current;
-
-    if (isPanMode) {
-      setIsPanning(true);
-      lastPanPoint.current = { x: e.clientX, y: e.clientY };
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (
+      !isCanvasPointerTarget(e.target, {
+        container: containerRef.current,
+        canvas: canvasRef.current,
+        previewCanvas: previewCanvasRef.current,
+      })
+    ) {
       return;
     }
 
-    if (drawingPen.tool === "text") {
+    const isPanMode = drawingPen.tool === "select" || e.button === 1 || isSpacePressed.current;
+
+    if (drawingPen.tool === "text" && !isPanMode) {
       const { x, y } = getCanvasCoords(e.clientX, e.clientY);
+      const container = containerRef.current;
+      const rect = container
+        ? container.getBoundingClientRect()
+        : { left: 0, top: 0, width: 1024, height: 768 };
+      const pos = getRelativeTextBoxPosition(e.clientX, e.clientY, rect);
       setTextInput({
         visible: true,
-        x: e.clientX,
-        y: e.clientY,
+        x: pos.x,
+        y: pos.y,
         canvasX: x,
         canvasY: y,
         value: "",
       });
+      return;
+    }
+
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore synthetic events that cannot be captured
+    }
+
+    if (isPanMode) {
+      isPanningRef.current = true;
+      setIsPanning(true);
+      lastPanPoint.current = { x: e.clientX, y: e.clientY };
       return;
     }
 
@@ -621,6 +802,7 @@ export default function WhiteBoard({
 
     if (drawingPen.tool === "pen" || drawingPen.tool === "highlighter" || drawingPen.tool === "eraser") {
       ctx.save();
+      hasActiveCtxSaveRef.current = true;
       ctx.scale(dprRef.current, dprRef.current);
       ctx.beginPath();
       ctx.moveTo(x, y);
@@ -721,67 +903,150 @@ export default function WhiteBoard({
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent) => {
-    if (isPanning) {
-      setIsPanning(false);
-      return;
+  const finalizePointerInteraction = useCallback(
+    (clientX: number, clientY: number) => {
+      if (isPanningRef.current || isPanning) {
+        isPanningRef.current = false;
+        setIsPanning(false);
+        return;
+      }
+
+      if (!isDrawing.current) return;
+      isDrawing.current = false;
+
+      const { x, y } = getCanvasCoords(clientX, clientY);
+      const tool = drawingPen.tool;
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext("2d");
+      if (hasActiveCtxSaveRef.current) {
+        ctx?.restore();
+        hasActiveCtxSaveRef.current = false;
+      }
+
+      const elementId = `stroke_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      let newElement: DrawingElement | null = null;
+
+      if (tool === "pen" || tool === "highlighter" || tool === "eraser") {
+        newElement = {
+          id: elementId,
+          authorId: currentUserId,
+          authorName: currentUserName,
+          tool,
+          color: drawingPen.color,
+          size: drawingPen.size,
+          points: [...strokePoints.current],
+          createdAt: Date.now(),
+        };
+        strokePoints.current = [];
+      } else if (tool === "rectangle" || tool === "circle" || tool === "line" || tool === "arrow") {
+        const previewCanvas = previewCanvasRef.current;
+        if (previewCanvas) {
+          const pctx = previewCanvas.getContext("2d");
+          pctx?.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+        }
+
+        const start = shapeStart.current || { x, y };
+        newElement = {
+          id: elementId,
+          authorId: currentUserId,
+          authorName: currentUserName,
+          tool,
+          color: drawingPen.color,
+          size: drawingPen.size,
+          startX: start.x,
+          startY: start.y,
+          endX: x,
+          endY: y,
+          createdAt: Date.now(),
+        };
+        shapeStart.current = null;
+      }
+
+      if (newElement) {
+        elementsRef.current.push(newElement);
+        undoOrderRef.current.push({ kind: "element" });
+        redoStackRef.current = []; // Reset redo stack on new action
+        broadcastElement(newElement);
+        updateUndoRedoState();
+        scheduleAutosave();
+        redrawAllElements();
+      }
+    },
+    [
+      isPanning,
+      getCanvasCoords,
+      drawingPen,
+      currentUserId,
+      currentUserName,
+      broadcastElement,
+      updateUndoRedoState,
+      scheduleAutosave,
+      redrawAllElements,
+    ]
+  );
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release failure on uncaptured pointer
     }
-
-    if (!isDrawing.current) return;
-    isDrawing.current = false;
-
-    const { x, y } = getCanvasCoords(e.clientX, e.clientY);
-    const tool = drawingPen.tool;
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    ctx?.restore();
-
-    const elementId = `stroke_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    let newElement: DrawingElement | null = null;
-
-    if (tool === "pen" || tool === "highlighter" || tool === "eraser") {
-      newElement = {
-        id: elementId,
-        authorId: currentUserId,
-        authorName: currentUserName,
-        tool,
-        color: drawingPen.color,
-        size: drawingPen.size,
-        points: [...strokePoints.current],
-        createdAt: Date.now(),
-      };
-      strokePoints.current = [];
-    } else if (tool === "rectangle" || tool === "circle" || tool === "line" || tool === "arrow") {
-      const previewCanvas = previewCanvasRef.current;
-      const pctx = previewCanvas?.getContext("2d");
-      pctx?.clearRect(0, 0, previewCanvas!.width, previewCanvas!.height);
-
-      const start = shapeStart.current || { x, y };
-      newElement = {
-        id: elementId,
-        authorId: currentUserId,
-        authorName: currentUserName,
-        tool,
-        color: drawingPen.color,
-        size: drawingPen.size,
-        startX: start.x,
-        startY: start.y,
-        endX: x,
-        endY: y,
-        createdAt: Date.now(),
-      };
-      shapeStart.current = null;
-    }
-
-    if (newElement) {
-      elementsRef.current.push(newElement);
-      redoStackRef.current = []; // Reset redo stack on new action
-      broadcastElement(newElement);
-      updateUndoRedoState();
-      scheduleAutosave();
-      redrawAllElements();
-    }
+    finalizePointerInteraction(e.clientX, e.clientY);
   };
+
+  // Fallback cleanup if pointer leaves window or window loses focus while drawing/panning (B-10)
+  useEffect(() => {
+    const handleWindowPointerUp = (e: PointerEvent) => {
+      if (isDrawing.current || isPanningRef.current) {
+        finalizePointerInteraction(e.clientX, e.clientY);
+      }
+    };
+    const handleWindowBlur = () => {
+      if (isPanningRef.current) {
+        isPanningRef.current = false;
+        setIsPanning(false);
+      }
+      if (isDrawing.current) {
+        isDrawing.current = false;
+        if (hasActiveCtxSaveRef.current) {
+          canvasRef.current?.getContext("2d")?.restore();
+          hasActiveCtxSaveRef.current = false;
+        }
+        strokePoints.current = [];
+        shapeStart.current = null;
+      }
+    };
+
+    window.addEventListener("pointerup", handleWindowPointerUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("pointerup", handleWindowPointerUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [finalizePointerInteraction]);
+
+  // Native non-passive wheel listener so Ctrl/Meta+Scroll prevents browser zoom (B-9)
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.05 : 0.95;
+        setZoom((z) => Math.min(Math.max(z * factor, 0.4), 3));
+      } else {
+        setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
+      }
+    };
+
+    container.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      container.removeEventListener("wheel", handleWheel);
+    };
+  }, []);
 
   // Commit text note as persistent element
   const handleCommitText = () => {
@@ -805,6 +1070,7 @@ export default function WhiteBoard({
     };
 
     elementsRef.current.push(newElement);
+    undoOrderRef.current.push({ kind: "element" });
     redoStackRef.current = [];
     broadcastElement(newElement);
     updateUndoRedoState();
@@ -813,43 +1079,34 @@ export default function WhiteBoard({
     setTextInput((prev) => ({ ...prev, visible: false, value: "" }));
   };
 
-  // Keyboard shortcuts (Z for Undo, Y for Redo, Spacebar for Pan, etc.)
+  // Keyboard shortcuts (Z/Y Undo/Redo, Spacebar Pan, V/P/H/E/R/O/A/L/T tools - B-8)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      const target = e.target as HTMLElement | null;
+      if (isEditableKeyboardTarget(target)) {
         return;
       }
 
-      if (e.code === "Space") {
-        isSpacePressed.current = true;
-      }
+      const action = resolveCanvasShortcut({
+        key: e.key,
+        code: e.code,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      });
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        if (e.shiftKey) {
-          handleRedo();
-        } else {
-          handleUndo();
-        }
+      if (action.type === "space_pan") {
         e.preventDefault();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        isSpacePressed.current = true;
+      } else if (action.type === "undo") {
+        e.preventDefault();
+        handleUndo();
+      } else if (action.type === "redo") {
+        e.preventDefault();
         handleRedo();
-        e.preventDefault();
-      } else if (e.key.toLowerCase() === "v") {
-        setDrawingPen((p) => ({ ...p, tool: "select" }));
-      } else if (e.key.toLowerCase() === "p") {
-        setDrawingPen((p) => ({ ...p, tool: "pen" }));
-      } else if (e.key.toLowerCase() === "h") {
-        setDrawingPen((p) => ({ ...p, tool: "highlighter" }));
-      } else if (e.key.toLowerCase() === "e") {
-        setDrawingPen((p) => ({ ...p, tool: "eraser" }));
-      } else if (e.key.toLowerCase() === "r") {
-        setDrawingPen((p) => ({ ...p, tool: "rectangle" }));
-      } else if (e.key.toLowerCase() === "o") {
-        setDrawingPen((p) => ({ ...p, tool: "circle" }));
-      } else if (e.key.toLowerCase() === "a") {
-        setDrawingPen((p) => ({ ...p, tool: "arrow" }));
-      } else if (e.key.toLowerCase() === "t") {
-        setDrawingPen((p) => ({ ...p, tool: "text" }));
+      } else if (action.type === "tool") {
+        setDrawingPen((p) => ({ ...p, tool: action.tool }));
       }
     };
 
@@ -876,15 +1133,7 @@ export default function WhiteBoard({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onWheel={(e) => {
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.05 : 0.95;
-          setZoom((z) => Math.min(Math.max(z * factor, 0.4), 3));
-        } else {
-          setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
-        }
-      }}
+      onPointerCancel={handlePointerUp}
     >
       {/* Paper Dotted Grid Pattern Background */}
       <div
@@ -938,7 +1187,7 @@ export default function WhiteBoard({
         ))}
       </div>
 
-      {/* Inline Text Box for Text Tool */}
+      {/* Inline Text Box for Text Tool (stops pointer propagation - B-6) */}
       {textInput.visible && (
         <div
           className="absolute z-50 rounded-xl bg-white p-2.5 shadow-paper-modal border border-[#e8e5df]"
@@ -946,6 +1195,8 @@ export default function WhiteBoard({
             left: `${textInput.x}px`,
             top: `${textInput.y}px`,
           }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
         >
           <textarea
             autoFocus
@@ -982,8 +1233,12 @@ export default function WhiteBoard({
         </div>
       )}
 
-      {/* Floating Bottom Toolbar */}
-      <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-full px-2">
+      {/* Floating Bottom Toolbar (stop propagation so pointer capture never steals clicks - B-10) */}
+      <div
+        className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-full px-2"
+        onPointerDown={(e) => e.stopPropagation()}
+        onPointerUp={(e) => e.stopPropagation()}
+      >
         <DrawingMenu
           drawingPen={drawingPen}
           setDrawingPen={setDrawingPen}
