@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createDrawingRoom } from "@/services/drawing-room.service";
 import { AppUserSession } from "@/services/user.service";
-import { X, Sparkles, Globe, Lock, KeyRound, ArrowRight, PenTool } from "lucide-react";
+import { shouldCloseModalOnKeyDown, validateNewRoomInput } from "@/lib/batch2Helpers";
+import { X, Globe, Lock, KeyRound, ArrowRight, PenTool } from "lucide-react";
 import Spinner from "@/components/videos/Spinner";
 
 interface NewRoomModalProps {
@@ -35,12 +36,44 @@ export default function NewRoomModal({
   const [isCreatingRoom, setIsCreatingRoom] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const resetForm = useCallback(() => {
+    setRoomName("");
+    setIsPublic(true);
+    setHasPassword(false);
+    setPassword("");
+    setError(null);
+  }, []);
+
+  const handleClose = useCallback(() => {
+    if (isCreatingRoom) return;
+    resetForm();
+    setShow(false);
+  }, [isCreatingRoom, resetForm, setShow]);
+
+  useEffect(() => {
+    if (!show) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (shouldCloseModalOnKeyDown(e.key, isCreatingRoom)) {
+        handleClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [show, isCreatingRoom, handleClose]);
+
   if (!show) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!roomName.trim()) {
-      setError("Please provide a room title.");
+    const userId = session?.user?.id;
+    const validationError = validateNewRoomInput({
+      roomName,
+      userId,
+      hasPassword,
+      password,
+    });
+    if (validationError || !userId) {
+      setError(validationError || "Your session is not ready. Please sign in again.");
       return;
     }
 
@@ -48,7 +81,6 @@ export default function NewRoomModal({
     setError(null);
 
     try {
-      const userId = session?.user?.id || "guest_user";
       const newRoom = await createDrawingRoom(
         roomName.trim(),
         userId,
@@ -58,6 +90,7 @@ export default function NewRoomModal({
 
       if (newRoom && newRoom[0]?.id) {
         await loadUserDrawingRooms();
+        resetForm();
         setShow(false);
         router.push(`/room/${newRoom[0].id}`);
       } else {
@@ -76,15 +109,21 @@ export default function NewRoomModal({
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-[#171717]/40 backdrop-blur-xs transition-opacity"
-        onClick={() => !isCreatingRoom && setShow(false)}
+        onClick={handleClose}
       />
 
       {/* Modal Dialog */}
-      <div className="relative w-full max-w-lg rounded-2xl border border-[#e8e5df] bg-[#ffffff] p-6 sm:p-7 shadow-paper-modal animate-in fade-in zoom-in-95 duration-150">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-room-modal-title"
+        className="relative w-full max-w-lg rounded-2xl border border-[#e8e5df] bg-[#ffffff] p-6 sm:p-7 shadow-paper-modal animate-in fade-in zoom-in-95 duration-150"
+      >
         <button
           type="button"
-          onClick={() => setShow(false)}
+          onClick={handleClose}
           disabled={isCreatingRoom}
+          aria-label="Close modal"
           className="absolute right-5 top-5 rounded-lg p-1.5 text-[#77736d] hover:bg-[#faf8f3] hover:text-[#171717] transition-colors"
         >
           <X className="h-4 w-4" />
@@ -95,7 +134,7 @@ export default function NewRoomModal({
             <PenTool className="h-3 w-3 text-[#d95b35]" />
             <span>New Creative Workspace</span>
           </div>
-          <h2 className="text-xl font-bold tracking-tight text-[#171717]">
+          <h2 id="new-room-modal-title" className="text-xl font-bold tracking-tight text-[#171717]">
             Create a Whiteboard Room
           </h2>
           <p className="text-xs text-[#77736d]">
@@ -214,7 +253,7 @@ export default function NewRoomModal({
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#e8e5df]">
             <button
               type="button"
-              onClick={() => setShow(false)}
+              onClick={handleClose}
               disabled={isCreatingRoom}
               className="rounded-lg px-4 py-2 text-xs font-semibold text-[#77736d] hover:bg-[#faf8f3] hover:text-[#171717] transition-colors"
             >

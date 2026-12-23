@@ -1,13 +1,13 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { AppUserSession, signOutUser } from "@/services/user.service";
 import { DrawingRoom } from "@/services/drawing-room.service";
+import { performSignOut } from "@/lib/batch2Helpers";
 import { 
   Share2, 
   Check, 
-  Users, 
   Globe, 
   Lock, 
   LayoutDashboard, 
@@ -31,22 +31,33 @@ interface NavbarProps {
   room?: DrawingRoom | null;
   isLoadingRoom?: boolean;
   participantCount?: number;
+  isLive?: boolean;
 }
 
 export default function Navbar({
   session,
-  owner,
   isRoom,
   room,
   isLoadingRoom,
   participantCount = 1,
+  isLive = false,
 }: NavbarProps) {
   const [copied, setCopied] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
 
   const shouldShowRoomName = isRoom && room?.name;
   const shouldShowRoomVisibilityBadge = isRoom && !isLoadingRoom;
-  const isRoomOwner = owner?.id === session?.user?.id;
+
+  useEffect(() => {
+    if (!showUserMenu) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowUserMenu(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [showUserMenu]);
 
   const handleCopyLink = () => {
     if (typeof window !== "undefined") {
@@ -57,8 +68,11 @@ export default function Navbar({
   };
 
   const handleSignOut = async () => {
-    await signOutUser();
-    window.location.href = "/login";
+    await performSignOut({
+      closeMenu: () => setShowUserMenu(false),
+      signOut: signOutUser,
+      navigateHard: (url) => window.location.assign(url),
+    });
   };
 
   const userColor = session?.user?.user_metadata?.userColor || "#d95b35";
@@ -129,9 +143,15 @@ export default function Navbar({
         {isRoom && (
           <div className="flex items-center gap-2">
             <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#faf8f3] border border-[#e8e5df] text-[11px] text-[#77736d]">
-              <span className="h-2 w-2 rounded-full bg-[#10b981] animate-pulse" />
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isLive || participantCount > 1
+                    ? "bg-[#10b981] animate-pulse"
+                    : "bg-[#9c978f]"
+                }`}
+              />
               <span className="font-medium text-[#171717]">{participantCount}</span>
-              <span>collaborating</span>
+              <span>{participantCount > 1 ? "collaborating" : "in room"}</span>
             </div>
           </div>
         )}

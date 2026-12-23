@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { DrawingRoom } from "@/services/drawing-room.service";
+import { isRoomOwner, runDeleteWithCleanup } from "@/lib/batch2Helpers";
 import { 
   ArrowRight, 
   Calendar, 
@@ -11,15 +12,13 @@ import {
   Copy, 
   Check, 
   Trash2,
-  PenTool,
-  KeyRound,
-  Sparkles
+  KeyRound
 } from "lucide-react";
 
 interface RoomCardProps {
   room: DrawingRoom;
   currentUserId?: string;
-  onDeleteRoom?: (roomId: string) => void;
+  onDeleteRoom?: (roomId: string) => Promise<boolean> | boolean | void;
 }
 
 export function RoomCard({ room, currentUserId, onDeleteRoom }: RoomCardProps) {
@@ -32,7 +31,7 @@ export function RoomCard({ room, currentUserId, onDeleteRoom }: RoomCardProps) {
     year: "numeric",
   });
 
-  const isOwner = currentUserId && (room.owner === currentUserId || room.owner === "system");
+  const isOwner = isRoomOwner(room.owner, currentUserId);
 
   const handleCopy = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -48,11 +47,13 @@ export function RoomCard({ room, currentUserId, onDeleteRoom }: RoomCardProps) {
   const handleDelete = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (!onDeleteRoom) return;
     if (confirm(`Are you sure you want to delete "${room.name}"?`)) {
-      setIsDeleting(true);
-      if (onDeleteRoom) {
-        onDeleteRoom(room.id);
-      }
+      await runDeleteWithCleanup({
+        roomId: room.id,
+        onDeleteRoom,
+        setIsDeleting,
+      });
     }
   };
 
@@ -127,6 +128,7 @@ export function RoomCard({ room, currentUserId, onDeleteRoom }: RoomCardProps) {
             type="button"
             onClick={handleCopy}
             title="Copy Invite Link"
+            aria-label={`Copy invite link for ${room.name}`}
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#e8e5df] bg-[#ffffff] text-[#77736d] hover:bg-[#faf8f3] hover:text-[#171717] transition-colors"
           >
             {copied ? (
@@ -136,13 +138,14 @@ export function RoomCard({ room, currentUserId, onDeleteRoom }: RoomCardProps) {
             )}
           </button>
 
-          {isOwner && onDeleteRoom && room.owner !== "system" && (
+          {isOwner && onDeleteRoom && (
             <button
               type="button"
               onClick={handleDelete}
               disabled={isDeleting}
               title="Delete Room"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#e8e5df] bg-[#ffffff] text-[#9c978f] hover:bg-[#fdf0e7] hover:text-[#d95b35] hover:border-[#fbd7c3] transition-colors"
+              aria-label={`Delete ${room.name}`}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#e8e5df] bg-[#ffffff] text-[#9c978f] hover:bg-[#fdf0e7] hover:text-[#d95b35] hover:border-[#fbd7c3] transition-colors disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>

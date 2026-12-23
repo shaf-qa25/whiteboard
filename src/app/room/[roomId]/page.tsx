@@ -4,10 +4,11 @@ import React, { useEffect, useState, use, Suspense } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { fetchDrawingRoomById, verifyRoomPasswordOnServer, DrawingRoom } from "@/services/drawing-room.service";
 import { fetchUserById, getUserSession, AppUserSession } from "@/services/user.service";
+import { performRoomUnlock } from "@/lib/batch2Helpers";
 import Navbar from "@/components/Navbar";
 import BoardContainer from "@/components/drawing-room/BoardContainer";
 import Spinner from "@/components/videos/Spinner";
-import { Lock, ArrowLeft, KeyRound, AlertCircle, ShieldAlert, PenTool } from "lucide-react";
+import { ArrowLeft, KeyRound, AlertCircle, ShieldAlert, PenTool } from "lucide-react";
 import Link from "next/link";
 
 interface PageProps {
@@ -142,41 +143,32 @@ function DrawingRoomContent(props: PageProps) {
     setPasswordErrorMessage("");
 
     try {
-      const res = await verifyRoomPasswordOnServer(
+      const result = await performRoomUnlock({
         roomId,
-        enteredPassword.trim(),
-        session?.user?.id || "guest_user"
-      );
+        enteredPassword,
+        userId: session?.user?.id,
+        currentRoom: room,
+        verifyPassword: verifyRoomPasswordOnServer,
+        fetchRoom: fetchDrawingRoomById,
+        fetchOwner: fetchUserById,
+      });
 
-      if (res.success) {
-        const issuedTicket = res.accessTicket || undefined;
-        if (res.accessTicket) {
-          setAccessTicket(res.accessTicket);
-        }
+      if (result.status === "ignored") return;
 
-        if (room) {
-          setRoom({ ...room, drawing: res.drawing ?? room.drawing });
-        } else {
-          // For password-protected private rooms, fetch full room metadata using the newly issued ticket
-          const unlocked = await fetchDrawingRoomById(roomId, session?.user?.id, issuedTicket);
-          if (unlocked.room) {
-            setRoom(unlocked.room);
-            if (unlocked.room.owner) {
-              const ownerProfile = await fetchUserById(unlocked.room.owner);
-              if (ownerProfile?.user) {
-                setOwner(ownerProfile.user);
-              }
-            }
-          }
+      if (result.accessTicket) {
+        setAccessTicket(result.accessTicket);
+      }
+
+      if (result.status === "unlocked") {
+        setRoom(result.room);
+        if (result.owner) {
+          setOwner(result.owner);
         }
         setIsLocked(false);
       } else {
         setPasswordError(true);
-        setPasswordErrorMessage(res.message || "Incorrect passcode. Please try again.");
+        setPasswordErrorMessage(result.message);
       }
-    } catch {
-      setPasswordError(true);
-      setPasswordErrorMessage("Failed to verify passcode. Please try again.");
     } finally {
       setIsVerifying(false);
     }

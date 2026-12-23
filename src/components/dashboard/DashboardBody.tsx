@@ -4,14 +4,15 @@ import React, { useEffect, useState, useMemo, useCallback } from "react";
 import Header from "./Header";
 import { RoomCard, RoomCardSkeleton } from "./RoomCard";
 import NewRoomModal from "./NewRoomModal";
-import { 
-  fetchUserDrawingRooms, 
-  fetchPublicDrawingRooms, 
-  deleteDrawingRoom, 
-  DrawingRoom 
+import {
+  fetchUserDrawingRooms,
+  fetchPublicDrawingRooms,
+  deleteDrawingRoom,
+  DrawingRoom,
 } from "@/services/drawing-room.service";
 import { AppUserSession } from "@/services/user.service";
-import { Search, Plus, PenTool, Globe, User, Sparkles } from "lucide-react";
+import { executeDashboardDelete, mergeDashboardRoomLists } from "@/lib/batch2Helpers";
+import { Search, Plus, PenTool, Globe, User, AlertCircle } from "lucide-react";
 
 interface DashboardBodyProps {
   session: AppUserSession | null;
@@ -20,57 +21,86 @@ interface DashboardBodyProps {
 type TabFilter = "all" | "my";
 
 export default function DashboardBody({ session }: DashboardBodyProps) {
-  const [rooms, setRooms] = useState<DrawingRoom[]>([]);
+  const [discoverRooms, setDiscoverRooms] = useState<DrawingRoom[]>([]);
+  const [myRooms, setMyRooms] = useState<DrawingRoom[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [showCreateRoomModal, setShowCreateRoomModal] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [activeTab, setActiveTab] = useState<TabFilter>("all");
 
   const userId = session?.user?.id;
 
+  const fetchBothRoomLists = useCallback(async (currentUserId?: string) => {
+    const publicList = await fetchPublicDrawingRooms();
+    const userList = currentUserId ? await fetchUserDrawingRooms(currentUserId) : [];
+    return mergeDashboardRoomLists(publicList, userList);
+  }, []);
+
   const loadRooms = useCallback(async () => {
     setLoading(true);
     try {
-      if (activeTab === "my" && userId) {
-        const userRooms = await fetchUserDrawingRooms(userId);
-        setRooms(userRooms);
-      } else {
-        // Fetch all accessible public rooms + user's rooms
-        const publicRooms = await fetchPublicDrawingRooms();
-        if (userId) {
-          const myRooms = await fetchUserDrawingRooms(userId);
-          // Deduplicate
-          const map = new Map<string, DrawingRoom>();
-          [...myRooms, ...publicRooms].forEach((r) => map.set(r.id, r));
-          setRooms(Array.from(map.values()));
-        } else {
-          setRooms(publicRooms);
-        }
-      }
+      const { all, mine } = await fetchBothRoomLists(userId);
+      setDiscoverRooms(all);
+      setMyRooms(mine);
     } catch (err) {
       console.error("Failed to load rooms:", err);
     } finally {
       setLoading(false);
     }
-  }, [activeTab, userId]);
+  }, [fetchBothRoomLists, userId]);
 
   useEffect(() => {
-    loadRooms();
-  }, [loadRooms]);
+    let isCancelled = false;
 
-  const handleDeleteRoom = async (roomId: string) => {
-    if (!userId) return;
-    const ok = await deleteDrawingRoom(roomId, userId);
-    if (ok) {
-      setRooms((prev) => prev.filter((r) => r.id !== roomId));
+    const run = async () => {
+      try {
+        const { all, mine } = await fetchBothRoomLists(userId);
+        if (!isCancelled) {
+          setDiscoverRooms(all);
+          setMyRooms(mine);
+        }
+      } catch (err) {
+        console.error("Failed to load rooms:", err);
+      } finally {
+        if (!isCancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void run();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [fetchBothRoomLists, userId]);
+
+  const handleDeleteRoom = async (roomId: string): Promise<boolean> => {
+    setDeleteError(null);
+    const result = await executeDashboardDelete({
+      userId,
+      roomId,
+      deleteRoom: deleteDrawingRoom,
+    });
+    if (result.ok) {
+      setDiscoverRooms((prev) => prev.filter((r) => r.id !== roomId));
+      setMyRooms((prev) => prev.filter((r) => r.id !== roomId));
+      return true;
     }
+    if (result.error) {
+      setDeleteError(result.error);
+    }
+    return false;
   };
 
+  const activeRooms = activeTab === "my" ? myRooms : discoverRooms;
+
   const filteredRooms = useMemo(() => {
-    if (!searchQuery.trim()) return rooms;
+    if (!searchQuery.trim()) return activeRooms;
     const q = searchQuery.toLowerCase();
-    return rooms.filter((r) => r.name.toLowerCase().includes(q));
-  }, [rooms, searchQuery]);
+    return activeRooms.filter((r) => r.name.toLowerCase().includes(q));
+  }, [activeRooms, searchQuery]);
 
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -78,8 +108,27 @@ export default function DashboardBody({ session }: DashboardBodyProps) {
       <Header
         session={session}
         setShowCreateRoomModal={setShowCreateRoomModal}
-        totalRoomsCount={rooms.length}
+        totalRoomsCount={discoverRooms.length}
       />
+
+      {deleteError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl bg-[#fdf0e7] p-3 text-xs text-[#9c3e1e] border border-[#fbd7c3]"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-[#d95b35]" />
+            <span>{deleteError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteError(null)}
+            className="text-[11px] font-semibold underline hover:text-[#171717]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Control Bar: Filter Tabs + Search */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-[#e8e5df] pb-5">
@@ -95,8 +144,14 @@ export default function DashboardBody({ session }: DashboardBodyProps) {
           >
             <Globe className="h-3.5 w-3.5" />
             <span>Discover Boards</span>
-            <span className={`ml-1 rounded-full px-2 py-0.2 text-[10px] ${activeTab === "all" ? "bg-white/20 text-white" : "bg-[#faf8f3] text-[#77736d] border border-[#e8e5df]"}`}>
-              {rooms.length}
+            <span
+              className={`ml-1 rounded-full px-2 py-0.2 text-[10px] ${
+                activeTab === "all"
+                  ? "bg-white/20 text-white"
+                  : "bg-[#faf8f3] text-[#77736d] border border-[#e8e5df]"
+              }`}
+            >
+              {discoverRooms.length}
             </span>
           </button>
 
@@ -111,6 +166,15 @@ export default function DashboardBody({ session }: DashboardBodyProps) {
           >
             <User className="h-3.5 w-3.5" />
             <span>My Boards</span>
+            <span
+              className={`ml-1 rounded-full px-2 py-0.2 text-[10px] ${
+                activeTab === "my"
+                  ? "bg-white/20 text-white"
+                  : "bg-[#faf8f3] text-[#77736d] border border-[#e8e5df]"
+              }`}
+            >
+              {myRooms.length}
+            </span>
           </button>
         </div>
 
