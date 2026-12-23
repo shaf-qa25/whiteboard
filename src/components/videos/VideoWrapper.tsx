@@ -2,14 +2,21 @@
 
 import React, { useEffect, useState, useRef } from "react";
 import {
+  Call,
   StreamCall,
   StreamVideo,
   StreamVideoClient,
-  User,
 } from "@stream-io/video-react-sdk";
 import { generateUserVideoToken } from "@/services/user.service";
+import {
+  connectStreamVideoCall,
+  resolveStreamApiKey,
+  safelyDisposeStreamSession,
+  stopTracks,
+  toggleLocalMediaKind,
+} from "@/lib/batch3Helpers";
 import Spinner from "./Spinner";
-import { Video, Mic, MicOff, VideoOff, Info } from "lucide-react";
+import { Video, Mic, MicOff, VideoOff, Info, AlertCircle, RefreshCw } from "lucide-react";
 
 interface VideoWrapperProps {
   children: React.ReactNode;
@@ -25,6 +32,8 @@ interface VideoWrapperProps {
   accessTicket?: string | null;
 }
 
+type ConnectionMode = "loading" | "connected" | "fallback" | "error";
+
 export default function VideoWrapper({
   children,
   userData,
@@ -32,155 +41,182 @@ export default function VideoWrapper({
   accessTicket,
 }: VideoWrapperProps) {
   const [client, setClient] = useState<StreamVideoClient | null>(null);
-  const [call, setCall] = useState<unknown | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [useFallbackMode, setUseFallbackMode] = useState(false);
+  const [call, setCall] = useState<Call | null>(null);
+  const [mode, setMode] = useState<ConnectionMode>("loading");
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
-  // Fallback state for local media preview when Stream credentials are not yet configured
+  // Fallback state for real local media preview when Stream credentials are not configured
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [fallbackCamActive, setFallbackCamActive] = useState(false);
   const [fallbackMicActive, setFallbackMicActive] = useState(false);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const callRef = useRef<any>(null);
+  const [fallbackMediaError, setFallbackMediaError] = useState<string | null>(null);
+  const [isTogglingMedia, setIsTogglingMedia] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const isUnmountedRef = useRef(false);
 
-  const apiKey =
-    process.env.NEXT_PUBLIC_STREAM_CHAT_API_KEY ||
-    process.env.STREAM_CHAT_API_KEY;
+  const apiKey = resolveStreamApiKey(process.env.NEXT_PUBLIC_STREAM_CHAT_API_KEY);
+  const userId = userData?.id;
+  const userDisplayName = userData?.user_metadata?.userName || "Participant";
 
-  // Ensure local media tracks are stopped when component unmounts (Step 6 - FUNC-02)
+  // Keep unmount flag current and release all local hardware tracks on unmount
   useEffect(() => {
+    isUnmountedRef.current = false;
     return () => {
+      isUnmountedRef.current = true;
       if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((t) => t.stop());
+        stopTracks(localStreamRef.current.getTracks());
         localStreamRef.current = null;
       }
     };
   }, []);
 
+  // Attach local MediaStream after the <video> element mounts (fixes B-2 black preview bug)
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    if (fallbackCamActive && localStream) {
+      videoEl.srcObject = localStream;
+    } else {
+      videoEl.srcObject = null;
+    }
+
+    return () => {
+      videoEl.srcObject = null;
+    };
+  }, [fallbackCamActive, localStream]);
+
   useEffect(() => {
     let activeClient: StreamVideoClient | null = null;
+    let activeCall: Call | null = null;
     let isCancelled = false;
 
     const initVideoCall = async () => {
-      if (!userData?.id || !callId) {
-        setLoading(false);
+      if (!userId || !callId) {
+        if (!isCancelled) {
+          setClient(null);
+          setCall(null);
+          setMode("fallback");
+        }
         return;
       }
 
-      // Check if Stream keys are provided
-      if (!apiKey || apiKey.includes("placeholder")) {
-        setUseFallbackMode(true);
-        setLoading(false);
+      if (!apiKey) {
+        if (!isCancelled) {
+          setClient(null);
+          setCall(null);
+          setMode("fallback");
+        }
         return;
       }
 
-      try {
-        const { token, isConfigured } = await generateUserVideoToken(userData.id, callId, accessTicket);
+      const result = await connectStreamVideoCall<StreamVideoClient, Call>({
+        apiKey,
+        user: {
+          id: userId,
+          name: userDisplayName,
+        },
+        callId,
+        accessTicket,
+        generateToken: generateUserVideoToken,
+        createClient: ({ apiKey: key, user, token }) =>
+          new StreamVideoClient({ apiKey: key, user, token }),
+        isCancelled: () => isCancelled,
+        onClientCreated: (createdClient) => {
+          activeClient = createdClient;
+        },
+        onCallCreated: (createdCall) => {
+          activeCall = createdCall;
+        },
+        onWarn: (message, err) => {
+          console.warn(message, err);
+        },
+      });
 
-        if (!isConfigured || !token) {
-          if (!isCancelled) {
-            setUseFallbackMode(true);
-            setLoading(false);
-          }
-          return;
-        }
+      if (result.status === "cancelled") {
+        return;
+      }
 
-        const userName = userData.user_metadata?.userName || "Participant";
-        const user: User = {
-          id: userData.id,
-          name: userName,
-          image: `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(
-            userName
-          )}`,
-        };
-
-        const videoClient = new StreamVideoClient({
-          apiKey,
-          user,
-          token,
-        });
-
-        activeClient = videoClient;
-
-        if (!isCancelled) {
-          setClient(videoClient);
-          const callInstance = videoClient.call("default", callId);
-          callRef.current = callInstance;
-          await callInstance.join({ create: true });
-          setCall(callInstance);
-          setLoading(false);
-        }
-      } catch (error) {
-        console.warn("Could not connect to Stream Video SDK, using fallback preview mode:", error);
-        if (!isCancelled) {
-          setUseFallbackMode(true);
-          setLoading(false);
-        }
+      if (result.status === "connected") {
+        setConnectionError(null);
+        setClient(result.client);
+        setCall(result.call);
+        setMode("connected");
+      } else if (result.status === "fallback") {
+        setConnectionError(null);
+        setClient(null);
+        setCall(null);
+        setMode("fallback");
+      } else {
+        setClient(null);
+        setCall(null);
+        setConnectionError(result.message);
+        setMode("error");
       }
     };
 
-    initVideoCall();
+    void initVideoCall();
 
     return () => {
       isCancelled = true;
-      // Step 6 (FUNC-02): Cleanly leave the Stream call to release remote session and local camera/mic
-      if (callRef.current) {
-        try {
-          callRef.current.leave().catch((err: unknown) => {
-            console.warn("Failed to leave Stream call cleanly:", err);
-          });
-          callRef.current = null;
-        } catch (err) {
-          console.warn("Exception leaving call:", err);
-        }
-      }
-
-      if (activeClient) {
-        try {
-          activeClient.disconnectUser().catch((err: unknown) => {
-            console.warn("Failed to disconnect Stream video client:", err);
-          });
-        } catch {
-          // ignore
-        }
-      }
+      void safelyDisposeStreamSession(activeCall, activeClient, (message, err) => {
+        console.warn(message, err);
+      });
     };
-  }, [userData?.id, userData?.user_metadata?.userName, callId, apiKey, accessTicket]);
+  }, [userId, userDisplayName, callId, apiKey, accessTicket, retryNonce]);
 
-  // Handle local camera preview in fallback mode
-  const toggleFallbackCamera = async () => {
-    if (fallbackCamActive) {
-      if (localStreamRef.current) {
-        localStreamRef.current.getVideoTracks().forEach((t) => t.stop());
-        localStreamRef.current = null;
-      }
-      setLocalStream(null);
-      setFallbackCamActive(false);
-    } else {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: fallbackMicActive,
-        });
-        localStreamRef.current = stream;
-        setLocalStream(stream);
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
+  const handleRetryConnect = () => {
+    setConnectionError(null);
+    setClient(null);
+    setCall(null);
+    setMode("loading");
+    setRetryNonce((n) => n + 1);
+  };
+
+  const handleToggleFallbackMedia = async (kind: "video" | "audio") => {
+    if (isTogglingMedia) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setFallbackMediaError("Media devices are not supported in this browser.");
+      return;
+    }
+
+    setIsTogglingMedia(true);
+    setFallbackMediaError(null);
+
+    try {
+      const result = await toggleLocalMediaKind<MediaStreamTrack, MediaStream>({
+        kind,
+        currentlyActive: kind === "video" ? fallbackCamActive : fallbackMicActive,
+        currentStream: localStreamRef.current,
+        getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+        createStream: (tracks) => new MediaStream(tracks),
+        isUnmounted: () => isUnmountedRef.current,
+      });
+
+      if (result.status === "cancelled") return;
+
+      if (result.status === "updated") {
+        localStreamRef.current = result.stream;
+        setLocalStream(result.stream);
+        if (kind === "video") {
+          setFallbackCamActive(result.active);
+        } else {
+          setFallbackMicActive(result.active);
         }
-        setFallbackCamActive(true);
-      } catch (err) {
-        console.warn("Camera access denied or unavailable:", err);
+      } else {
+        setFallbackMediaError(result.message);
+      }
+    } finally {
+      if (!isUnmountedRef.current) {
+        setIsTogglingMedia(false);
       }
     }
   };
 
-  const toggleFallbackMic = () => {
-    setFallbackMicActive(!fallbackMicActive);
-  };
-
-  if (loading) {
+  if (mode === "loading") {
     return (
       <div className="flex h-40 w-full flex-col items-center justify-center rounded-2xl bg-[#faf8f3] border border-[#e8e5df] p-4 text-[#77736d]">
         <Spinner className="h-5 w-5 text-[#d95b35] mb-2" />
@@ -190,16 +226,48 @@ export default function VideoWrapper({
   }
 
   // Live Stream SDK connected
-  if (client && call) {
+  if (mode === "connected" && client && call) {
     return (
       <StreamVideo client={client}>
-        {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-        <StreamCall call={call as any}>{children}</StreamCall>
+        <StreamCall call={call}>{children}</StreamCall>
       </StreamVideo>
     );
   }
 
-  // Graceful Fallback / Demo Mode UI when Stream keys are not yet configured in .env
+  // Real connection / authorization failure (distinct from Stream being unconfigured)
+  if (mode === "error") {
+    return (
+      <div className="flex flex-col gap-3 w-full rounded-2xl bg-white p-4 border border-[#fbd7c3] text-[#171717] shadow-paper">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-xl bg-[#fdf0e7] p-3 text-xs text-[#9c3e1e] border border-[#fbd7c3]"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-[#d95b35] mt-0.5" />
+          <span>{connectionError || "Could not connect to the video call."}</span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRetryConnect}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#171717] px-3 py-2 text-xs font-semibold text-[#fffefb] hover:bg-[#2b2b2b] transition-colors cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-[#d95b35]" />
+            <span>Retry Call</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode("fallback")}
+            className="flex items-center justify-center rounded-xl border border-[#e8e5df] bg-white px-3 py-2 text-xs font-semibold text-[#77736d] hover:bg-[#faf8f3] hover:text-[#171717] transition-colors cursor-pointer"
+          >
+            Camera Test
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Graceful Fallback / Demo Mode UI when Stream keys are not yet configured
   const userName = userData?.user_metadata?.userName || "You";
   const userColor = userData?.user_metadata?.userColor || "#d95b35";
 
@@ -207,7 +275,11 @@ export default function VideoWrapper({
     <div className="flex flex-col gap-3 w-full rounded-2xl bg-white p-3.5 border border-[#e8e5df] text-[#171717] shadow-paper">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
-          <span className="h-2 w-2 rounded-full bg-[#10b981] animate-pulse" />
+          <span
+            className={`h-2 w-2 rounded-full ${
+              fallbackCamActive || fallbackMicActive ? "bg-[#10b981] animate-pulse" : "bg-[#9c978f]"
+            }`}
+          />
           <span>Local Video Preview</span>
         </div>
         <span className="text-[10px] font-medium text-[#d95b35] bg-[#fdf0e7] px-2 py-0.5 rounded-full border border-[#fbd7c3]">
@@ -246,12 +318,25 @@ export default function VideoWrapper({
         </div>
       </div>
 
+      {fallbackMediaError && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 rounded-lg bg-[#fdf0e7] p-2 text-[10px] text-[#9c3e1e] border border-[#fbd7c3]"
+        >
+          <AlertCircle className="h-3.5 w-3.5 text-[#d95b35] shrink-0" />
+          <span>{fallbackMediaError}</span>
+        </div>
+      )}
+
       {/* Controls */}
       <div className="flex items-center justify-center gap-2">
         <button
           type="button"
-          onClick={toggleFallbackMic}
-          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+          onClick={() => void handleToggleFallbackMedia("audio")}
+          disabled={isTogglingMedia}
+          aria-pressed={fallbackMicActive}
+          aria-label={fallbackMicActive ? "Mute microphone" : "Unmute microphone"}
+          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
             !fallbackMicActive
               ? "bg-[#fdf0e7] text-[#d95b35] border border-[#fbd7c3]"
               : "bg-white text-[#171717] border border-[#e8e5df]"
@@ -263,8 +348,11 @@ export default function VideoWrapper({
 
         <button
           type="button"
-          onClick={toggleFallbackCamera}
-          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+          onClick={() => void handleToggleFallbackMedia("video")}
+          disabled={isTogglingMedia}
+          aria-pressed={fallbackCamActive}
+          aria-label={fallbackCamActive ? "Turn camera off" : "Turn camera on"}
+          className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
             !fallbackCamActive
               ? "bg-white text-[#77736d] border border-[#e8e5df] hover:text-[#171717]"
               : "bg-[#171717] text-[#fffefb]"
