@@ -63,6 +63,57 @@ interface PeerCursor {
 
 type SyncStatus = "connected" | "connecting" | "offline";
 
+export interface AutosaveRevisionState {
+  latestRevision: number;
+  savedRevision: number;
+  isDirty: boolean;
+}
+
+/**
+ * Coordinates async autosave calls using monotonic revisions so failed saves
+ * preserve dirty state for retry/unmount flush, and stale out-of-order responses
+ * never clear dirty state or overwrite newer edits' save status.
+ */
+export async function runAutosaveAttempt(deps: {
+  state: AutosaveRevisionState;
+  flush: () => Promise<boolean>;
+  onStatusChange?: (saveFailed: boolean) => void;
+  isUnmounted?: () => boolean;
+}): Promise<boolean> {
+  if (!deps.state.isDirty || deps.state.latestRevision <= deps.state.savedRevision) {
+    return false;
+  }
+
+  const attemptRevision = deps.state.latestRevision;
+  let ok = false;
+  try {
+    ok = await deps.flush();
+  } catch {
+    ok = false;
+  }
+
+  if (ok) {
+    if (attemptRevision > deps.state.savedRevision) {
+      deps.state.savedRevision = attemptRevision;
+    }
+    if (deps.state.latestRevision <= deps.state.savedRevision) {
+      deps.state.isDirty = false;
+      if (!deps.isUnmounted?.()) {
+        deps.onStatusChange?.(false);
+      }
+    }
+    return true;
+  }
+
+  if (attemptRevision > deps.state.savedRevision) {
+    deps.state.isDirty = true;
+    if (!deps.isUnmounted?.()) {
+      deps.onStatusChange?.(true);
+    }
+  }
+  return false;
+}
+
 export default function WhiteBoard({
   room,
   drawingPen,
@@ -84,6 +135,7 @@ export default function WhiteBoard({
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     getInitialSyncStatus(isSupabaseConfigured, room.id)
   );
+  const [saveFailed, setSaveFailed] = useState<boolean>(false);
 
   // Element-based collaborative history (solves multi-user undo conflicts)
   const elementsRef = useRef<DrawingElement[]>([]);
@@ -126,7 +178,12 @@ export default function WhiteBoard({
   const channelRef = useRef<RealtimeChannel | null>(null);
   const localBroadcastRef = useRef<BroadcastChannel | null>(null);
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const isDirtyRef = useRef<boolean>(false);
+  const autosaveStateRef = useRef<AutosaveRevisionState>({
+    latestRevision: 0,
+    savedRevision: 0,
+    isDirty: false,
+  });
+  const isUnmountedRef = useRef<boolean>(false);
   const dprRef = useRef<number>(1);
   const lastCursorSentRef = useRef({ lastSentAt: 0, lastX: 0, lastY: 0 });
 
@@ -301,42 +358,58 @@ export default function WhiteBoard({
     updateUndoRedoState();
   }, [drawElement, updateUndoRedoState]);
 
-  // Optimized debounced autosave: persists compressed vector JSON and flushes on unmount (B-11)
-  const scheduleAutosave = useCallback(() => {
-    isDirtyRef.current = true;
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(async () => {
-      saveTimeoutRef.current = null;
-      const ctx = latestSaveContextRef.current;
-      const dirty = isDirtyRef.current;
-      isDirtyRef.current = false;
-      await flushPendingAutosave({
-        isDirty: dirty,
-        elements: elementsRef.current,
-        roomId: ctx.roomId,
-        userId: ctx.userId,
-        accessTicket: ctx.accessTicket,
-        saveDrawing: updateRoomDrawing,
-      });
-    }, 800);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-        saveTimeoutRef.current = null;
-      }
-      if (isDirtyRef.current) {
-        const ctx = latestSaveContextRef.current;
-        isDirtyRef.current = false;
-        void flushPendingAutosave({
+  const performAutosave = useCallback(async () => {
+    const ctx = latestSaveContextRef.current;
+    await runAutosaveAttempt({
+      state: autosaveStateRef.current,
+      flush: () =>
+        flushPendingAutosave({
           isDirty: true,
           elements: elementsRef.current,
           roomId: ctx.roomId,
           userId: ctx.userId,
           accessTicket: ctx.accessTicket,
           saveDrawing: updateRoomDrawing,
+        }),
+      onStatusChange: (failed) => setSaveFailed(failed),
+      isUnmounted: () => isUnmountedRef.current,
+    });
+  }, []);
+
+  // Optimized debounced autosave: persists vector JSON safely and preserves dirty state on failure (B-11)
+  const scheduleAutosave = useCallback(() => {
+    autosaveStateRef.current.latestRevision += 1;
+    autosaveStateRef.current.isDirty = true;
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      saveTimeoutRef.current = null;
+      void performAutosave();
+    }, 800);
+  }, [performAutosave]);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    const autosaveState = autosaveStateRef.current;
+    return () => {
+      isUnmountedRef.current = true;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (autosaveState.isDirty) {
+        const ctx = latestSaveContextRef.current;
+        void runAutosaveAttempt({
+          state: autosaveState,
+          flush: () =>
+            flushPendingAutosave({
+              isDirty: true,
+              elements: elementsRef.current,
+              roomId: ctx.roomId,
+              userId: ctx.userId,
+              accessTicket: ctx.accessTicket,
+              saveDrawing: updateRoomDrawing,
+            }),
+          isUnmounted: () => true,
         });
       }
     };
@@ -1348,6 +1421,21 @@ export default function WhiteBoard({
         )}
         <span className="text-[#e8e5df]">•</span>
         <span className="font-mono text-[#171717]">{Math.round(zoom * 100)}%</span>
+        {saveFailed && (
+          <>
+            <span className="text-[#e8e5df]">•</span>
+            <span role="alert" className="text-[#9c3e1e] font-semibold">
+              Save failed
+            </span>
+            <button
+              type="button"
+              onClick={() => void performAutosave()}
+              className="pointer-events-auto rounded-md bg-[#fdf0e7] border border-[#fbd7c3] px-1.5 py-0.5 text-[10px] font-semibold text-[#9c3e1e] hover:bg-[#fae3d5] transition-colors cursor-pointer"
+            >
+              Retry
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

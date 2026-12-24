@@ -1005,7 +1005,7 @@ describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
     );
     assert.equal(ownerDel.status, 200);
 
-    // Drawing route: private room + stale ticket + DB error + valid ticket
+    // Drawing route: unauthenticated returns 401; authenticated non-owner returns 403
     const privUnauth = await drawingRoute.POST(
       makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
         method: "POST",
@@ -1013,7 +1013,17 @@ describe("H-2, M-4 & room-state: /api/room/[roomId] & /drawing", () => {
       }),
       { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
     );
-    assert.equal(privUnauth.status, 403);
+    assert.equal(privUnauth.status, 401);
+
+    const privNonOwner = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.8.0.22" },
+        body: { drawing: "[]" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(privNonOwner.status, 403);
 
     const bobPwTicket = pw.generateRoomAccessTicket(ROOM_PW_PRIVATE, BOB_UUID, {
       isPublic: false,
@@ -1070,6 +1080,7 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     const tooBig = await drawingRoute.POST(
       makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
         method: "POST",
+        headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.7.0.1" },
         body: { drawing: oversized },
       }),
       { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
@@ -1090,6 +1101,7 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
       const res = await drawingRoute.POST(
         makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
           method: "POST",
+          headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.7.0.1" },
           body: { drawing: payload },
         }),
         { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
@@ -1100,6 +1112,7 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     const validVector = await drawingRoute.POST(
       makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
         method: "POST",
+        headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.7.0.1" },
         body: { drawing: VALID_DRAWING_JSON },
       }),
       { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
@@ -1109,11 +1122,90 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     const validPng = await drawingRoute.POST(
       makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
         method: "POST",
+        headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.7.0.1" },
         body: { drawing: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" },
       }),
       { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
     );
     assert.equal(validPng.status, 200);
+  });
+
+  test("Blocker #2: public drawing POST requires auth (401), allows Bearer & signed guest, and rate-limits at 429", async () => {
+    // Unauthenticated overwrite on public room MUST return 401
+    const unauthPublic = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        headers: { "x-forwarded-for": "10.8.0.10" },
+        body: { drawing: "[]" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(unauthPublic.status, 401);
+
+    // Invalid guest token MUST return 401
+    const forgedGuest = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        headers: { "x-guest-token": "forged.token", "x-forwarded-for": "10.8.0.10" },
+        body: { drawing: "[]" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(forgedGuest.status, 401);
+
+    // Signed guest token can save to public room (200)
+    const guestToken = pw.generateGuestSessionToken("guest_aabbccddeeff0011", "Guest", "#3b82f6");
+    const guestSave = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        headers: { "x-guest-token": guestToken, "x-forwarded-for": "10.8.0.11" },
+        body: { drawing: VALID_DRAWING_JSON },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(guestSave.status, 200);
+
+    // Rate limit enforces 429 + Retry-After after 60 saves/min per (ip, roomId)
+    for (let i = 0; i < 60; i++) {
+      const ok = await drawingRoute.POST(
+        makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+          method: "POST",
+          headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.8.0.77" },
+          body: { drawing: VALID_DRAWING_JSON },
+        }),
+        { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+      );
+      assert.equal(ok.status, 200);
+    }
+    const limited = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PUBLIC}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer alice-bearer", "x-forwarded-for": "10.8.0.77" },
+        body: { drawing: VALID_DRAWING_JSON },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PUBLIC }) }
+    );
+    assert.equal(limited.status, 429);
+    assert.ok(limited.headers.get("Retry-After"));
+  });
+
+  test("Blocker #3: concurrent verify-password requests cannot bypass the 5-attempt limit (TOCTOU fix)", async () => {
+    const requests = Array.from({ length: 12 }, () =>
+      verifyPasswordRoute.POST(
+        makeReq("http://localhost/api/room/verify-password", {
+          method: "POST",
+          headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.8.0.88" },
+          body: { roomId: ROOM_PW_PRIVATE, password: "wrongpassword" },
+        })
+      )
+    );
+    const responses = await Promise.all(requests);
+    const statuses = responses.map((r) => r.status);
+    const unauthorizedCount = statuses.filter((s) => s === 401).length;
+    const rateLimitedCount = statuses.filter((s) => s === 429).length;
+
+    assert.equal(unauthorizedCount, 5, `Expected exactly 5 attempts to reach bcrypt, got ${unauthorizedCount}`);
+    assert.equal(rateLimitedCount, 7, `Expected 7 concurrent attempts to be rate-limited, got ${rateLimitedCount}`);
   });
 
   test("M-2: sanitizes guest color/name, enforces 16-hex guestId, and rate-limits at 429", async () => {
@@ -1236,7 +1328,7 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
   });
 
   test("M-1 regression: runs authorization before schema parsing and supports up to 256-char authorName", async () => {
-    // Unauthorized caller sending malformed JSON to a private room MUST get 403 (not 400 from JSON parsing)
+    // Unauthenticated caller sending malformed JSON to a private room MUST get 401 (not 400 from JSON parsing)
     const unauthBadJson = await drawingRoute.POST(
       makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
         method: "POST",
@@ -1244,7 +1336,18 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
       }),
       { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
     );
-    assert.equal(unauthBadJson.status, 403);
+    assert.equal(unauthBadJson.status, 401);
+
+    // Authenticated non-owner sending malformed JSON to a private room MUST get 403 (auth before schema)
+    const nonOwnerBadJson = await drawingRoute.POST(
+      makeReq(`http://localhost/api/room/${ROOM_PRIVATE}/drawing`, {
+        method: "POST",
+        headers: { authorization: "Bearer bob-bearer", "x-forwarded-for": "10.8.0.21" },
+        body: { drawing: "{malformed-not-json" },
+      }),
+      { params: Promise.resolve({ roomId: ROOM_PRIVATE }) }
+    );
+    assert.equal(nonOwnerBadJson.status, 403);
 
     // Oversized (>2 MB) still short-circuits early with 413 even without auth
     const unauthTooBig = await drawingRoute.POST(
@@ -1310,6 +1413,12 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     );
     assert.match(migrationSql, /^BEGIN;/m);
     assert.match(migrationSql, /^COMMIT;\s*$/m);
+    // Blocker #1: drawing column must be revoked from anon/authenticated SELECT
+    assert.match(migrationSql, /REVOKE ALL \(password, drawing\) ON TABLE public\."drawing-rooms"/);
+    const grantSelectMatch = migrationSql.match(/GRANT SELECT \(([^)]+)\)/);
+    assert.ok(grantSelectMatch, "Missing GRANT SELECT column list");
+    assert.ok(!grantSelectMatch[1].includes("drawing"), "drawing must NOT be in GRANT SELECT");
+    assert.ok(!grantSelectMatch[1].includes("password"), "password must NOT be in GRANT SELECT");
 
     const verifySql = fs.readFileSync(
       path.join(repoRoot, "supabase/migrations/verify_rls.sql"),
@@ -1329,6 +1438,10 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     assert.ok(betweenAnonAndAuth.includes("RESET ROLE;"), "Missing RESET ROLE after anon block");
     assert.ok(betweenAuthAndTeardown.includes("RESET ROLE;"), "Missing RESET ROLE after authenticated block");
 
+    // Must explicitly verify direct SELECT drawing denial for both anon and authenticated
+    assert.match(betweenAnonAndAuth, /SELECT drawing FROM public\."drawing-rooms"/);
+    assert.match(betweenAuthAndTeardown, /SELECT drawing FROM public\."drawing-rooms"/);
+
     // Must explicitly verify DELETE on system room
     assert.match(
       betweenAuthAndTeardown,
@@ -1340,6 +1453,114 @@ describe("P1 Batch 1: M-1 drawing validation, M-2 guest hardening, M-3 profile a
     const reportedMatch = verifySql.match(/ALL (\d+) SECURITY AUDIT CHECKS PASSED/);
     assert.ok(reportedMatch, "Missing summary assertion count message");
     assert.equal(Number(reportedMatch[1]), passCount);
-    assert.equal(passCount, 21);
+    assert.equal(passCount, 24);
+  });
+
+  test("Blocker #4: WhiteBoard runAutosaveAttempt preserves dirty state on failure, retries, and ignores stale responses", async () => {
+    const ts = require("typescript");
+    const vm = require("node:vm");
+    const wbPath = path.join(process.cwd(), "src/components/drawing-room/WhiteBoard.tsx");
+    const wbSource = fs.readFileSync(wbPath, "utf8");
+    const { outputText } = ts.transpileModule(wbSource, {
+      fileName: wbPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+        strict: true,
+      },
+    });
+    const wbMod = { exports: {} };
+    const fn = vm.runInThisContext(
+      `(function(exports, module, require) { ${outputText}\n})`,
+      { filename: wbPath }
+    );
+    fn(wbMod.exports, wbMod, (spec) => {
+      if (spec === "react") return { __esModule: true, default: {}, useEffect() {}, useRef: (v) => ({ current: v }), useState: (v) => [typeof v === "function" ? v() : v, () => {}], useCallback: (f) => f };
+      if (spec === "react/jsx-runtime") return { jsx: () => null, jsxs: () => null, Fragment: "Fragment" };
+      return {};
+    });
+
+    const { runAutosaveAttempt } = wbMod.exports;
+    assert.equal(typeof runAutosaveAttempt, "function");
+
+    const statuses = [];
+    const state = { latestRevision: 1, savedRevision: 0, isDirty: true };
+
+    // 1. Failed save (returns false) keeps dirty=true and reports saveFailed=true
+    const failed1 = await runAutosaveAttempt({
+      state,
+      flush: async () => false,
+      onStatusChange: (failed) => statuses.push(failed),
+    });
+    assert.equal(failed1, false);
+    assert.equal(state.isDirty, true);
+    assert.equal(state.savedRevision, 0);
+    assert.deepEqual(statuses, [true]);
+
+    // 2. Thrown error also preserves dirty state
+    const failed2 = await runAutosaveAttempt({
+      state,
+      flush: async () => {
+        throw new Error("network down");
+      },
+      onStatusChange: (failed) => statuses.push(failed),
+    });
+    assert.equal(failed2, false);
+    assert.equal(state.isDirty, true);
+    assert.equal(state.savedRevision, 0);
+
+    // 3. New edit while Save #1 is in flight keeps dirty=true when Save #1 resolves ok
+    let resolveSave1;
+    const save1Promise = runAutosaveAttempt({
+      state,
+      flush: () => new Promise((r) => { resolveSave1 = r; }),
+      onStatusChange: (failed) => statuses.push(failed),
+    });
+    state.latestRevision = 2;
+    state.isDirty = true;
+    resolveSave1(true);
+    const save1Ok = await save1Promise;
+    assert.equal(save1Ok, true);
+    assert.equal(state.savedRevision, 1);
+    assert.equal(state.isDirty, true, "Newer edit must remain dirty after older save completes");
+
+    // 4. Stale failure for rev 2 arriving AFTER rev 3 already saved must NOT re-dirty state
+    let resolveStaleFail;
+    const stalePromise = runAutosaveAttempt({
+      state,
+      flush: () => new Promise((r) => { resolveStaleFail = r; }),
+      onStatusChange: (failed) => statuses.push(failed),
+    });
+    state.latestRevision = 3;
+    const save3Ok = await runAutosaveAttempt({
+      state,
+      flush: async () => true,
+      onStatusChange: (failed) => statuses.push(failed),
+    });
+    assert.equal(save3Ok, true);
+    assert.equal(state.savedRevision, 3);
+    assert.equal(state.isDirty, false);
+    assert.equal(statuses[statuses.length - 1], false);
+
+    const statusCountBeforeStale = statuses.length;
+    resolveStaleFail(false);
+    await stalePromise;
+    assert.equal(state.isDirty, false, "Stale failure must not mark clean newer revision dirty");
+    assert.equal(statuses.length, statusCountBeforeStale);
+
+    // 5. Unmounted call does not emit UI status updates
+    state.latestRevision = 4;
+    state.isDirty = true;
+    let unmountStatusCalled = false;
+    await runAutosaveAttempt({
+      state,
+      flush: async () => false,
+      onStatusChange: () => { unmountStatusCalled = true; },
+      isUnmounted: () => true,
+    });
+    assert.equal(unmountStatusCalled, false);
+    assert.equal(state.isDirty, true);
   });
 });

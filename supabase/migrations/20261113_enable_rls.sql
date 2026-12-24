@@ -87,10 +87,11 @@ USING (
 -- 9. Column-Level Security (CLS):
 -- Revoke all table-level and column-level privileges from anon, authenticated, and PUBLIC.
 REVOKE ALL ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
-REVOKE ALL (password) ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
+REVOKE ALL (password, drawing) ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
 
--- Grant SELECT only on safe non-sensitive columns (password column is NEVER readable by clients)
-GRANT SELECT (id, name, owner, "isPublic", "isPasswordProtected", drawing, created_at, updated_at)
+-- Grant SELECT only on safe non-sensitive metadata columns (password and drawing are NEVER
+-- readable directly by clients; all canvas reads go through server-authorized GET /api/room/[roomId])
+GRANT SELECT (id, name, owner, "isPublic", "isPasswordProtected", created_at, updated_at)
   ON TABLE public."drawing-rooms" TO anon, authenticated;
 
 -- Allow direct INSERT only for authenticated role on safe columns (password is server-only; anon revoked)

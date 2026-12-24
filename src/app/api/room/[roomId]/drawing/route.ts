@@ -11,8 +11,22 @@ import {
   isValidRoomUuid,
   resolveCallerIdentity,
 } from "@/lib/serverAuth";
+import {
+  buildRateLimitHeaders,
+  createRateLimiter,
+  getTrustedClientIp,
+} from "@/lib/rateLimit";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
+
+// Rate limit: 60 drawing saves per minute per (client IP, room UUID).
+// Uses Upstash Redis when configured; otherwise bounded per-instance memory fallback.
+const drawingRateLimiter = createRateLimiter({
+  namespace: "drawing-save",
+  maxRequests: 60,
+  windowMs: 60 * 1000,
+  maxEntries: 5_000,
+});
 const MAX_DRAWING_BYTES = 2 * 1024 * 1024; // 2 MB UTF-8 cap
 const MAX_ELEMENTS = 5000;
 const MAX_POINTS_PER_ELEMENT = 10000;
@@ -121,6 +135,33 @@ export async function POST(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ message: "Database service unavailable" }, { status: 503 });
     }
 
+    // Require a cryptographically verified caller identity for ALL drawing saves (including public rooms)
+    const callerIdentity = await resolveCallerIdentity(req, body);
+    if (!callerIdentity) {
+      return NextResponse.json(
+        { message: "Authentication required to update this room's canvas." },
+        { status: 401 }
+      );
+    }
+
+    const ip = getTrustedClientIp(req.headers);
+    const rateResult = await drawingRateLimiter.consume(`${ip}_${roomId}`);
+    if (rateResult.error === "redis_unavailable") {
+      return NextResponse.json(
+        { message: "Rate limit service unavailable. Please try again shortly." },
+        { status: 503 }
+      );
+    }
+    if (!rateResult.allowed) {
+      return NextResponse.json(
+        {
+          message: "Too many drawing save requests. Please wait before retrying.",
+          retryAfter: rateResult.retryAfterSeconds,
+        },
+        { status: 429, headers: buildRateLimitHeaders(rateResult) }
+      );
+    }
+
     // Include `password` strictly server-side to validate room-state ticket fingerprint
     const { data: room, error: fetchErr } = await dbClient
       .from(DRAWING_ROOM_TABLE)
@@ -140,17 +181,15 @@ export async function POST(req: NextRequest, context: RouteContext) {
       return NextResponse.json({ message: "Room not found" }, { status: 404 });
     }
 
-    const callerIdentity = await resolveCallerIdentity(req, body);
     const accessTicket = extractAccessTicket(req, body);
     const roomState = {
       isPublic: Boolean(room.isPublic),
       isPasswordProtected: Boolean(room.isPasswordProtected),
       password: room.password,
     };
-    const isOwner = Boolean(callerIdentity && callerIdentity.userId === room.owner);
+    const isOwner = callerIdentity.userId === room.owner;
     const hasValidTicket = Boolean(
-      callerIdentity &&
-        accessTicket &&
+      accessTicket &&
         verifyRoomAccessTicket(accessTicket, roomId, callerIdentity.userId, roomState)
     );
 

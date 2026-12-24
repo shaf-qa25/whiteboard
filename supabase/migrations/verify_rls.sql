@@ -18,14 +18,16 @@ BEGIN
     '11111111-1111-1111-1111-111111111111',
     '22222222-2222-2222-2222-222222222222',
     '33333333-3333-3333-3333-333333333333',
-    '44444444-4444-4444-4444-444444444444'
+    '44444444-4444-4444-4444-444444444444',
+    '55555555-5555-5555-5555-555555555555'
   );
 
-  INSERT INTO public."drawing-rooms" (id, name, owner, "isPublic", "isPasswordProtected", password)
+  INSERT INTO public."drawing-rooms" (id, name, owner, "isPublic", "isPasswordProtected", password, drawing)
   VALUES
-    ('11111111-1111-1111-1111-111111111111', 'Public Test Room', 'a0000000-0000-0000-0000-000000000001', true, false, NULL),
-    ('22222222-2222-2222-2222-222222222222', 'Private Test Room', 'a0000000-0000-0000-0000-000000000001', false, true, '$2b$10$tXFj4wMooGH7EK3t3.gnne4x787D.QCNXSdO8uruNp8.BaU7CjBv2'),
-    ('44444444-4444-4444-4444-444444444444', 'System Test Room', 'system', true, false, NULL);
+    ('11111111-1111-1111-1111-111111111111', 'Public Test Room', 'a0000000-0000-0000-0000-000000000001', true, false, NULL, '[{"id":"pub-el"}]'),
+    ('22222222-2222-2222-2222-222222222222', 'Private Test Room', 'a0000000-0000-0000-0000-000000000001', false, true, '$2b$10$tXFj4wMooGH7EK3t3.gnne4x787D.QCNXSdO8uruNp8.BaU7CjBv2', '[{"id":"priv-el"}]'),
+    ('44444444-4444-4444-4444-444444444444', 'System Test Room', 'system', true, false, NULL, NULL),
+    ('55555555-5555-5555-5555-555555555555', 'Public Password Test Room', 'a0000000-0000-0000-0000-000000000001', true, true, '$2b$10$tXFj4wMooGH7EK3t3.gnne4x787D.QCNXSdO8uruNp8.BaU7CjBv2', '[{"id":"pub-pw-secret"}]');
 
   RAISE NOTICE 'Setup complete: Public, Private+Password, and System test rooms created.';
 END $$;
@@ -46,7 +48,7 @@ BEGIN
     RAISE EXCEPTION '[FAIL] Test 2.1: Anonymous user read private room!';
   END IF;
 
-  -- Test 2.2: Anon can read public room safe columns (Expected: 1 row)
+  -- Test 2.2: Anon can read public room safe metadata columns (Expected: 1 row)
   SELECT count(*) INTO v_rows FROM public."drawing-rooms" WHERE id = '11111111-1111-1111-1111-111111111111';
   IF v_rows = 1 THEN
     RAISE NOTICE '[PASS] Test 2.2: Anonymous user can read public room (1 row returned)';
@@ -142,6 +144,32 @@ BEGIN
     RAISE NOTICE '[PASS] Test 2.8: Anonymous direct INSERT (system spoofing) blocked';
   ELSE
     RAISE EXCEPTION '[FAIL] Test 2.8: Anonymous user was permitted to INSERT system room!';
+  END IF;
+
+  -- Test 2.9: Anon SELECT on drawing column (public room) is blocked
+  v_caught := false;
+  BEGIN
+    EXECUTE 'SELECT drawing FROM public."drawing-rooms" WHERE id = ''11111111-1111-1111-1111-111111111111''';
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_caught := true;
+  END;
+  IF v_caught THEN
+    RAISE NOTICE '[PASS] Test 2.9: Anonymous SELECT drawing on public room threw expected insufficient_privilege';
+  ELSE
+    RAISE EXCEPTION '[FAIL] Test 2.9: Anonymous user was permitted to SELECT drawing!';
+  END IF;
+
+  -- Test 2.10: Anon SELECT on drawing column (public password-protected room) is blocked
+  v_caught := false;
+  BEGIN
+    EXECUTE 'SELECT drawing FROM public."drawing-rooms" WHERE id = ''55555555-5555-5555-5555-555555555555''';
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_caught := true;
+  END;
+  IF v_caught THEN
+    RAISE NOTICE '[PASS] Test 2.10: Anonymous SELECT drawing on password-protected public room threw expected insufficient_privilege';
+  ELSE
+    RAISE EXCEPTION '[FAIL] Test 2.10: Anonymous user bypassed password gate via direct SELECT drawing!';
   END IF;
 
   -- Restore privileged role before Step 3 switches to authenticated
@@ -298,6 +326,20 @@ BEGIN
     RAISE EXCEPTION '[FAIL] Test 3.13: Authenticated user deleted system room!';
   END IF;
 
+  -- Test 3.14: Authenticated Bob CANNOT bypass password gate by directly selecting drawing column
+  PERFORM set_config('request.jwt.claim.sub', 'b0000000-0000-0000-0000-000000000002', true);
+  v_caught := false;
+  BEGIN
+    EXECUTE 'SELECT drawing FROM public."drawing-rooms" WHERE id = ''55555555-5555-5555-5555-555555555555''';
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_caught := true;
+  END;
+  IF v_caught THEN
+    RAISE NOTICE '[PASS] Test 3.14: Authenticated SELECT drawing threw expected insufficient_privilege';
+  ELSE
+    RAISE EXCEPTION '[FAIL] Test 3.14: Authenticated user was permitted to SELECT drawing directly!';
+  END IF;
+
   -- Restore privileged role before Step 4 teardown
   RESET ROLE;
 END $$;
@@ -310,10 +352,11 @@ BEGIN
     '11111111-1111-1111-1111-111111111111',
     '22222222-2222-2222-2222-222222222222',
     '33333333-3333-3333-3333-333333333333',
-    '44444444-4444-4444-4444-444444444444'
+    '44444444-4444-4444-4444-444444444444',
+    '55555555-5555-5555-5555-555555555555'
   );
   RAISE NOTICE 'Teardown complete: All test rooms cleaned up.';
-  RAISE NOTICE 'ALL 21 SECURITY AUDIT CHECKS PASSED WITH EXPLICIT ASSERTIONS!';
+  RAISE NOTICE 'ALL 24 SECURITY AUDIT CHECKS PASSED WITH EXPLICIT ASSERTIONS!';
 END $$;
 
 ROLLBACK;

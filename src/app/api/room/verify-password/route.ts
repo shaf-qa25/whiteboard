@@ -123,40 +123,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Atomically reserve attempt slot BEFORE bcrypt compare to prevent concurrent TOCTOU brute-force
     const rateLimitKey = `${ip}_${roomId}`;
-    const rateCheck = await passwordRateLimiter.check(rateLimitKey);
+    const rateResult = await passwordRateLimiter.consume(rateLimitKey);
 
-    if (rateCheck.error === "redis_unavailable") {
+    if (rateResult.error === "redis_unavailable") {
       return NextResponse.json(
         { message: "Rate limit service unavailable. Please try again shortly." },
         { status: 503 }
       );
     }
 
-    if (!rateCheck.allowed) {
+    if (!rateResult.allowed) {
       return NextResponse.json(
         {
-          message: `Too many failed password attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
-          retryAfter: rateCheck.retryAfterSeconds,
+          message: `Too many failed password attempts. Please wait ${rateResult.retryAfterSeconds} seconds before trying again.`,
+          retryAfter: rateResult.retryAfterSeconds,
         },
-        { status: 429, headers: buildRateLimitHeaders(rateCheck) }
+        { status: 429, headers: buildRateLimitHeaders(rateResult) }
       );
     }
 
     const isMatch = await verifyRoomPassword(password, data.password);
 
     if (!isMatch) {
-      const updatedLimit = await passwordRateLimiter.increment(rateLimitKey);
-      if (updatedLimit.error === "redis_unavailable") {
-        return NextResponse.json(
-          { message: "Rate limit service unavailable. Please try again shortly." },
-          { status: 503 }
-        );
-      }
       return NextResponse.json(
         {
           message: "Incorrect room password",
-          remainingAttempts: updatedLimit.remaining,
+          remainingAttempts: rateResult.remaining,
         },
         { status: 401 }
       );
