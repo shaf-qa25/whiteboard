@@ -6,6 +6,7 @@ import Navbar from "@/components/Navbar";
 import DashboardBody from "@/components/dashboard/DashboardBody";
 import { getUserSession, AppUserSession } from "@/services/user.service";
 import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
+import { resolveDashboardSession } from "@/lib/batch2Helpers";
 import Spinner from "@/components/videos/Spinner";
 import { Layers } from "lucide-react";
 
@@ -36,45 +37,35 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
-    getUserSession()
-      .then((currentSession) => {
-        if (currentSession?.user) {
-          const meta = currentSession.user.user_metadata || {};
-          const isNewUser = !meta.userName || !meta.userColor;
+    let isCancelled = false;
 
-          if (isNewUser) {
-            const userName = meta.userName || createUsernameFromEmail(currentSession.user.email || "");
-            const userColor = meta.userColor || generateUserColor();
-
-            if (isSupabaseConfigured) {
-              supabase.auth.updateUser({
-                data: { userName, userColor },
-              });
-            }
-
-            const updatedSession: AppUserSession = {
-              user: {
-                ...currentSession.user,
-                user_metadata: {
-                  ...meta,
-                  userName,
-                  userColor,
-                },
-              },
-            };
-            setSession(updatedSession);
-          } else {
-            setSession(currentSession);
-          }
-          setIsAuthenticating(false);
-        } else {
-          router.push("/login?redirect=/dashboard");
-        }
-      })
-      .catch((err) => {
-        console.error("Session verification error:", err);
-        router.push("/login?redirect=/dashboard");
+    const initSession = async () => {
+      const result = await resolveDashboardSession({
+        getSession: getUserSession,
+        isSupabaseConfigured,
+        updateUserMetadata: (data) => supabase.auth.updateUser({ data }),
+        createUsernameFromEmail,
+        generateUserColor,
+        isCancelled: () => isCancelled,
+        onWarn: (message, detail) => console.warn(message, detail),
+        onError: (message, err) => console.error(message, err),
       });
+
+      if (result.status === "cancelled") return;
+      if (result.status === "redirect") {
+        router.push(result.redirectTo);
+        return;
+      }
+
+      setSession(result.session);
+      setIsAuthenticating(false);
+    };
+
+    void initSession();
+
+    return () => {
+      isCancelled = true;
+    };
   }, [router]);
 
   if (isAuthenticating) {

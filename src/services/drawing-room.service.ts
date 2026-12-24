@@ -1,7 +1,10 @@
 import { isSupabaseConfigured, supabase } from "../lib/initSupabase";
-import { getGuestToken } from "./user.service";
+import { getAuthHeaders } from "./user.service";
 
 export const DRAWING_ROOM_TABLE = "drawing-rooms";
+export const DEMO_ROOM_ID = "demo-room-101";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface DrawingRoom {
   id: string;
@@ -18,16 +21,21 @@ export interface DrawingRoom {
 export interface FetchRoomResult {
   room: DrawingRoom | null;
   isPrivateForbidden?: boolean;
+  isPasswordProtected?: boolean;
 }
 
 const LOCAL_ROOMS_KEY = "collabboard_local_rooms";
+
+const isLocalOnlyRoomId = (id: string): boolean => {
+  return id === DEMO_ROOM_ID || id.startsWith("room_");
+};
 
 const getLocalRooms = (): DrawingRoom[] => {
   if (typeof window === "undefined") return [];
   const stored = localStorage.getItem(LOCAL_ROOMS_KEY);
   if (!stored) {
     const sample: DrawingRoom = {
-      id: "demo-room-101",
+      id: DEMO_ROOM_ID,
       name: "Team Brainstorming & Architecture",
       owner: "system",
       isPublic: true,
@@ -53,6 +61,7 @@ const saveLocalRooms = (rooms: DrawingRoom[]) => {
 
 /**
  * Creates a drawing room via the secure server-side API (with bcrypt password hashing).
+ * Never silently swallows server errors into fake local-only rooms.
  */
 export const createDrawingRoom = async (
   name: string,
@@ -61,51 +70,37 @@ export const createDrawingRoom = async (
   password?: string
 ): Promise<DrawingRoom[] | null> => {
   if (typeof window !== "undefined") {
-    try {
-      const guestToken = getGuestToken();
-      const res = await fetch("/api/room/create", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(guestToken ? { "x-guest-token": guestToken } : {}),
-        },
-        body: JSON.stringify({ name, userId, isPublic, password, guestToken }),
-      });
+    const authHeaders = await getAuthHeaders();
+    const res = await fetch("/api/room/create", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
+      body: JSON.stringify({ name, userId, isPublic, password }),
+    });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data.room) {
-          const rooms = getLocalRooms();
-          rooms.unshift(data.room);
-          saveLocalRooms(rooms);
-          return [data.room];
-        }
-      } else {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.message || "Failed to create room");
-      }
-    } catch (err) {
-      console.warn("Server API room creation error, falling back to local:", err);
+    if (!res.ok) {
+      const errorData = await res.json().catch(() => ({}));
+      throw new Error(
+        typeof errorData?.message === "string" && errorData.message
+          ? errorData.message
+          : "Failed to create room"
+      );
     }
+
+    const data = await res.json();
+    if (!data?.room) {
+      throw new Error("Server did not return the created room");
+    }
+
+    const rooms = getLocalRooms();
+    rooms.unshift(data.room);
+    saveLocalRooms(rooms);
+    return [data.room];
   }
 
-  // Local fallback
-  const newRoomId = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `room_${Date.now()}`;
-  const now = new Date().toISOString();
-  const localRoom: DrawingRoom = {
-    id: newRoomId,
-    name,
-    owner: userId,
-    isPublic,
-    isPasswordProtected: Boolean(password),
-    created_at: now,
-    drawing: null,
-  };
-
-  const rooms = getLocalRooms();
-  rooms.unshift(localRoom);
-  saveLocalRooms(rooms);
-  return [localRoom];
+  return null;
 };
 
 /**
@@ -167,59 +162,56 @@ export const fetchPublicDrawingRooms = async (): Promise<DrawingRoom[]> => {
 
 /**
  * Fetches a single drawing room by ID via the secure server authorization endpoint.
- * Enforces server-side authorization: returns 403 for unauthorized private rooms.
+ * Enforces server-side authorization: never falls back to anon Supabase or localStorage
+ * for server-managed UUID rooms when the server denies or fails.
  */
 export const fetchDrawingRoomById = async (
   id: string,
-  userId?: string,
+  _userId?: string,
   ticket?: string
 ): Promise<FetchRoomResult> => {
+  void _userId;
+
+  // Serve built-in demo / legacy local-only non-UUID rooms locally without triggering 400 API errors
+  if (isLocalOnlyRoomId(id)) {
+    const found = getLocalRooms().find((r) => r.id === id);
+    return { room: found ?? null };
+  }
+
+  if (!UUID_REGEX.test(id)) {
+    return { room: null };
+  }
+
   if (typeof window !== "undefined") {
     try {
-      const guestToken = getGuestToken();
-      const q = new URLSearchParams();
-      if (userId) q.set("userId", userId);
-      if (ticket) q.set("ticket", ticket);
-      if (guestToken) q.set("guestToken", guestToken);
-
-      const res = await fetch(`/api/room/${id}?${q.toString()}`, {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/room/${encodeURIComponent(id)}`, {
         headers: {
-          ...(guestToken ? { "x-guest-token": guestToken } : {}),
+          ...authHeaders,
+          ...(ticket ? { "x-access-ticket": ticket } : {}),
         },
       });
+
       if (res.status === 403) {
-        return { room: null, isPrivateForbidden: true };
+        const body = await res.json().catch(() => ({}));
+        return {
+          room: null,
+          isPrivateForbidden: true,
+          isPasswordProtected: Boolean(body?.isPasswordProtected),
+        };
       }
+
       if (res.ok) {
         const data = await res.json();
-        if (data.room) {
-          return { room: data.room };
-        }
+        return { room: data?.room ?? null };
       }
+
+      // Fail closed on 400 / 401 / 404 / 500 / 503 — never bypass the server endpoint
+      return { room: null };
     } catch (err) {
-      console.warn("fetchDrawingRoomById API failed, attempting fallback:", err);
+      console.warn("fetchDrawingRoomById API request failed:", err);
+      return { room: null };
     }
-  }
-
-  if (isSupabaseConfigured) {
-    try {
-      const { data, error } = await supabase
-        .from(DRAWING_ROOM_TABLE)
-        .select("id, name, owner, isPublic, isPasswordProtected, created_at, updated_at, drawing")
-        .eq("id", id);
-
-      if (!error && data && data.length > 0) {
-        return { room: data[0] as DrawingRoom };
-      }
-    } catch (err) {
-      console.warn("Supabase fetchDrawingRoomById error:", err);
-    }
-  }
-
-  const rooms = getLocalRooms();
-  const found = rooms.find((r) => r.id === id);
-  if (found) {
-    return { room: found };
   }
 
   return { room: null };
@@ -232,26 +224,31 @@ export const verifyRoomPasswordOnServer = async (
   roomId: string,
   password: string,
   userId: string = "guest_user"
-): Promise<{ success: boolean; message?: string; accessTicket?: string; drawing?: string | null }> => {
+): Promise<{ success: boolean; message?: string; accessTicket?: string | null; drawing?: string | null }> => {
   try {
+    const authHeaders = await getAuthHeaders();
     const res = await fetch("/api/room/verify-password", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
       body: JSON.stringify({ roomId, password, userId }),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
       return data;
     }
     return { success: false, message: data.message || "Failed to verify room password" };
-  } catch (err) {
+  } catch {
     return { success: false, message: "Network error while verifying password" };
   }
 };
 
 /**
- * Updates room canvas drawing via authorized server endpoint
+ * Updates room canvas drawing via authorized server endpoint.
+ * Never returns fake `true` when the server rejects or fails for a UUID room.
  */
 export const updateRoomDrawing = async (
   roomId: string,
@@ -259,76 +256,84 @@ export const updateRoomDrawing = async (
   userId?: string,
   accessTicket?: string
 ): Promise<boolean> => {
+  if (isLocalOnlyRoomId(roomId)) {
+    const rooms = getLocalRooms();
+    const room = rooms.find((r) => r.id === roomId);
+    if (room) {
+      room.drawing = drawing;
+      room.updated_at = new Date().toISOString();
+      saveLocalRooms(rooms);
+      return true;
+    }
+    return false;
+  }
+
+  if (!UUID_REGEX.test(roomId)) {
+    return false;
+  }
+
   if (typeof window !== "undefined") {
     try {
-      const guestToken = getGuestToken();
-      const res = await fetch(`/api/room/${roomId}/drawing`, {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/room/${encodeURIComponent(roomId)}/drawing`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(guestToken ? { "x-guest-token": guestToken } : {}),
+          ...authHeaders,
+          ...(accessTicket ? { "x-access-ticket": accessTicket } : {}),
         },
-        body: JSON.stringify({ drawing, userId, accessTicket, guestToken }),
+        body: JSON.stringify({ drawing, userId }),
       });
-      if (res.ok) return true;
+      return res.ok;
     } catch {
-      // ignore
+      return false;
     }
   }
 
-  // Local storage fallback
-  const rooms = getLocalRooms();
-  const room = rooms.find((r) => r.id === roomId);
-  if (room) {
-    room.drawing = drawing;
-    room.updated_at = new Date().toISOString();
-    saveLocalRooms(rooms);
-  }
-  return true;
+  return false;
 };
 
 /**
- * Deletes drawing room via server ownership check
+ * Deletes drawing room via server ownership check.
+ * Never falls back to direct Supabase delete or returns fake `true` on failure.
  */
 export const deleteDrawingRoom = async (roomId: string, userId: string): Promise<boolean> => {
+  if (isLocalOnlyRoomId(roomId)) {
+    const rooms = getLocalRooms();
+    const existing = rooms.find((r) => r.id === roomId);
+    if (!existing || existing.owner === "system" || existing.owner !== userId) {
+      return false;
+    }
+    saveLocalRooms(rooms.filter((r) => r.id !== roomId));
+    return true;
+  }
+
+  if (!UUID_REGEX.test(roomId)) {
+    return false;
+  }
+
   if (typeof window !== "undefined") {
     try {
-      const guestToken = getGuestToken();
-      const res = await fetch(`/api/room/${roomId}`, {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/room/${encodeURIComponent(roomId)}`, {
         method: "DELETE",
         headers: {
           "Content-Type": "application/json",
-          ...(guestToken ? { "x-guest-token": guestToken } : {}),
+          ...authHeaders,
         },
-        body: JSON.stringify({ userId, guestToken }),
+        body: JSON.stringify({ userId }),
       });
       if (res.ok) {
-        let rooms = getLocalRooms();
-        rooms = rooms.filter((r) => r.id !== roomId);
+        const rooms = getLocalRooms().filter((r) => r.id !== roomId);
         saveLocalRooms(rooms);
         return true;
       }
+      return false;
     } catch (err) {
       console.warn("deleteDrawingRoom server API error:", err);
+      return false;
     }
   }
 
-  if (isSupabaseConfigured) {
-    try {
-      const { error } = await supabase
-        .from(DRAWING_ROOM_TABLE)
-        .delete()
-        .eq("id", roomId)
-        .eq("owner", userId);
-
-      if (!error) return true;
-    } catch (err) {
-      console.warn("Supabase deleteDrawingRoom error:", err);
-    }
-  }
-
-  let rooms = getLocalRooms();
-  rooms = rooms.filter((r) => r.id !== roomId);
-  saveLocalRooms(rooms);
-  return true;
+  return false;
 };

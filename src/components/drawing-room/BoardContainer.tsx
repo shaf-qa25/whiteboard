@@ -6,6 +6,7 @@ import VideoWrapper from "../videos/VideoWrapper";
 import VideoLayout from "../videos/VideoLayout";
 import { DrawingRoom } from "@/services/drawing-room.service";
 import { AppUserSession } from "@/services/user.service";
+import ErrorBoundary from "../ErrorBoundary";
 import { Video, ChevronRight, ChevronLeft, Sparkles } from "lucide-react";
 
 export type ToolType =
@@ -50,13 +51,20 @@ export default function BoardContainer({
     <div className="relative flex h-[calc(100vh-3.75rem)] w-full overflow-hidden bg-[#fffefb]">
       {/* Main Interactive Canvas Area */}
       <div className="relative flex-1 h-full w-full overflow-hidden">
-        <WhiteBoard
-          room={room}
-          drawingPen={drawingPen}
-          setDrawingPen={setDrawingPen}
-          session={session}
-          accessTicket={accessTicket}
-        />
+        <ErrorBoundary
+          scope="whiteboard"
+          title="Canvas encountered an error"
+          description="The drawing surface stopped unexpectedly. Your video call is still active—retry to reload the whiteboard."
+          resetLabel="Reload canvas"
+        >
+          <WhiteBoard
+            room={room}
+            drawingPen={drawingPen}
+            setDrawingPen={setDrawingPen}
+            session={session}
+            accessTicket={accessTicket}
+          />
+        </ErrorBoundary>
       </div>
 
       {/* Floating Toggle for Video Panel */}
@@ -77,9 +85,17 @@ export default function BoardContainer({
       {isVideoPanelOpen && (
         <aside className="relative z-30 w-80 shrink-0 border-l border-[#e8e5df] bg-[#ffffff] p-4 shadow-paper flex flex-col justify-between overflow-y-auto transition-all animate-in slide-in-from-right duration-150">
           <div className="w-full">
-            <VideoWrapper userData={session?.user || null} callId={room.id} accessTicket={accessTicket}>
-              <VideoLayout setParticipantCount={setParticipantCount} />
-            </VideoWrapper>
+            <ErrorBoundary
+              scope="video-panel"
+              title="Video call unavailable"
+              description="The video panel ran into an error, but your whiteboard remains active. Retry to reconnect."
+              resetLabel="Retry video"
+              compact
+            >
+              <VideoWrapper userData={session?.user || null} callId={room.id} accessTicket={accessTicket}>
+                <VideoLayout setParticipantCount={setParticipantCount} />
+              </VideoWrapper>
+            </ErrorBoundary>
           </div>
 
           <div className="mt-4 pt-3 border-t border-[#e8e5df] text-center">

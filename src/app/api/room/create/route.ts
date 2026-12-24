@@ -1,72 +1,100 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import { getSupabaseServerAdmin } from "@/lib/supabaseServerAdmin";
-import { supabase, isSupabaseConfigured } from "@/lib/initSupabase";
-import { hashRoomPassword } from "@/lib/passwordSecurity";
-import { resolveCallerIdentity } from "@/lib/serverAuth";
+import { hashRoomPassword, TicketSecretConfigError } from "@/lib/passwordSecurity";
+import {
+  AuthServiceUnavailableError,
+  GUEST_ID_REGEX,
+  UUID_REGEX,
+  resolveCallerIdentity,
+} from "@/lib/serverAuth";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => ({}));
-    const { name, userId, isPublic = true, password } = body;
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const name = typeof body.name === "string" ? body.name : "";
+    const requestedUserId = typeof body.userId === "string" ? body.userId.trim() : null;
+    const isPublic = body.isPublic === undefined ? true : Boolean(body.isPublic);
+    const rawPassword = body.password;
 
-    // 1. Validation
-    if (!name || typeof name !== "string" || name.trim().length === 0) {
-      return NextResponse.json({ message: "Room title is required" }, { status: 400 });
-    }
-    if (name.trim().length > 100) {
-      return NextResponse.json({ message: "Room title must be 100 characters or less" }, { status: 400 });
-    }
-    if (!userId || typeof userId !== "string" || userId.trim().toLowerCase() === "system") {
-      return NextResponse.json({ message: "Invalid user ID" }, { status: 400 });
-    }
-
-    const cleanUserId = userId.trim();
-    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const GUEST_REGEX = /^guest_[a-zA-Z0-9_-]{2,50}$/;
-
-    if (!UUID_REGEX.test(cleanUserId) && !GUEST_REGEX.test(cleanUserId)) {
-      return NextResponse.json({ message: "User ID format is invalid" }, { status: 400 });
-    }
-
-    // Cryptographic Identity Verification (Step 1 - GUEST IDENTITY SECURITY)
-    // If a signed guest token or bearer token is present, enforce caller identity matches requested owner
-    const callerIdentity = await resolveCallerIdentity(req, body);
-    if (callerIdentity && callerIdentity.userId !== cleanUserId) {
+    // 1. Fail closed if server database/auth admin client is unavailable
+    const dbClient = getSupabaseServerAdmin();
+    if (!dbClient) {
       return NextResponse.json(
-        { message: "Identity mismatch: cannot create room under an unverified user ID" },
+        { message: "Database service unavailable" },
+        { status: 503 }
+      );
+    }
+
+    // 2. Mandatory cryptographic caller authentication (fail closed)
+    const callerIdentity = await resolveCallerIdentity(req, body);
+    if (!callerIdentity) {
+      return NextResponse.json(
+        { message: "Authentication required to create a room" },
         { status: 401 }
       );
     }
 
-    let hashedPassword: string | null = null;
-    const isPasswordProtected = Boolean(password && typeof password === "string" && password.trim().length > 0);
+    const ownerId = callerIdentity.userId;
+    if (ownerId.toLowerCase() === "system" || (!UUID_REGEX.test(ownerId) && !GUEST_ID_REGEX.test(ownerId))) {
+      return NextResponse.json({ message: "Authenticated user ID format is invalid" }, { status: 401 });
+    }
 
-    if (isPasswordProtected) {
-      if (password.length < 4) {
+    if (requestedUserId && requestedUserId !== ownerId) {
+      return NextResponse.json(
+        { message: "Identity mismatch: cannot create room under another user ID" },
+        { status: 401 }
+      );
+    }
+
+    // 3. Input validation
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      return NextResponse.json({ message: "Room title is required" }, { status: 400 });
+    }
+    if (trimmedName.length > 100) {
+      return NextResponse.json({ message: "Room title must be 100 characters or less" }, { status: 400 });
+    }
+
+    let hashedPassword: string | null = null;
+    let isPasswordProtected = false;
+
+    if (rawPassword !== undefined && rawPassword !== null && rawPassword !== "") {
+      if (typeof rawPassword !== "string") {
+        return NextResponse.json({ message: "Invalid room password format" }, { status: 400 });
+      }
+      if (rawPassword.trim().length === 0) {
+        return NextResponse.json(
+          { message: "Room password cannot contain only whitespace" },
+          { status: 400 }
+        );
+      }
+      if (rawPassword.length < 4) {
         return NextResponse.json(
           { message: "Room password must be at least 4 characters long" },
           { status: 400 }
         );
       }
-      if (password.length > 100) {
+      if (rawPassword.length > 100) {
         return NextResponse.json(
           { message: "Room password must be 100 characters or less" },
           { status: 400 }
         );
       }
-      hashedPassword = await hashRoomPassword(password);
+      hashedPassword = await hashRoomPassword(rawPassword);
+      isPasswordProtected = true;
     }
 
-    const roomId = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `room_${Date.now()}`;
+    const roomId = crypto.randomUUID();
     const now = new Date().toISOString();
 
     const insertPayload = {
       id: roomId,
-      name: name.trim(),
-      owner: cleanUserId,
-      isPublic: Boolean(isPublic),
+      name: trimmedName,
+      owner: ownerId,
+      isPublic,
       isPasswordProtected,
       password: hashedPassword,
       drawing: null,
@@ -74,43 +102,41 @@ export async function POST(req: NextRequest) {
       updated_at: now,
     };
 
-    // Use admin client if available, or standard supabase client
-    const dbClient = getSupabaseServerAdmin() || (isSupabaseConfigured ? supabase : null);
+    const { data, error } = await dbClient
+      .from(DRAWING_ROOM_TABLE)
+      .insert(insertPayload)
+      .select("id, name, owner, isPublic, isPasswordProtected, created_at, updated_at, drawing");
 
-    if (dbClient) {
-      const { data, error } = await dbClient
-        .from(DRAWING_ROOM_TABLE)
-        .insert(insertPayload)
-        .select("id, name, owner, isPublic, isPasswordProtected, created_at, updated_at, drawing");
-
-      if (error) {
-        console.error("Database room creation error:", error);
-        return NextResponse.json(
-          { message: "Failed to create room in database: " + error.message },
-          { status: 500 }
-        );
-      }
-
-      if (data && data.length > 0) {
-        return NextResponse.json({ room: data[0] });
-      }
+    if (error) {
+      console.error("Database room creation error:", error);
+      return NextResponse.json(
+        { message: "Database service unavailable" },
+        { status: 503 }
+      );
     }
 
-    // Fallback response for offline/local mode (never returns password)
-    const safeLocalRoom = {
-      id: roomId,
-      name: name.trim(),
-      owner: userId,
-      isPublic: Boolean(isPublic),
-      isPasswordProtected,
-      created_at: now,
-      updated_at: now,
-      drawing: null,
-    };
+    if (!data || data.length === 0) {
+      return NextResponse.json(
+        { message: "Failed to create room in database" },
+        { status: 500 }
+      );
+    }
 
-    return NextResponse.json({ room: safeLocalRoom });
+    return NextResponse.json({ room: data[0] });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    return NextResponse.json({ message }, { status: 500 });
+    if (err instanceof TicketSecretConfigError) {
+      return NextResponse.json(
+        { message: "Server authentication is not properly configured" },
+        { status: 503 }
+      );
+    }
+    if (err instanceof AuthServiceUnavailableError) {
+      return NextResponse.json(
+        { message: "Authentication service unavailable" },
+        { status: 503 }
+      );
+    }
+    console.error("Unhandled error in room create:", err);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
   }
 }

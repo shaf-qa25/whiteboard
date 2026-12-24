@@ -10,6 +10,7 @@ export interface AppUserSession {
       isGuest?: boolean;
     };
   };
+  access_token?: string;
   guestToken?: string;
 }
 
@@ -22,106 +23,165 @@ export const getGuestToken = (): string | null => {
   if (!stored) return null;
   try {
     const session = JSON.parse(stored);
-    return session.guestToken || null;
+    return typeof session?.guestToken === "string" && session.guestToken
+      ? session.guestToken
+      : null;
   } catch {
     return null;
   }
 };
 
-// Retrieve current session (Supabase or local Guest fallback)
-export const getUserSession = async (): Promise<AppUserSession | null> => {
+/**
+ * Builds authentication headers for server API calls:
+ * - Registered Supabase users: sends `Authorization: Bearer <access_token>`.
+ * - Guest users: sends `x-guest-token: <signed_guest_token>`.
+ * Never places sensitive tokens in URL query parameters.
+ */
+export const getAuthHeaders = async (): Promise<Record<string, string>> => {
   if (isSupabaseConfigured) {
     try {
       const { data, error } = await supabase.auth.getSession();
-      if (!error && data?.session) {
-        return data.session as unknown as AppUserSession;
+      const accessToken = !error ? data?.session?.access_token : null;
+      if (accessToken) {
+        return { Authorization: `Bearer ${accessToken}` };
+      }
+    } catch (err) {
+      console.warn("Supabase auth session read failed:", err);
+    }
+  }
+
+  const guestToken = getGuestToken();
+  if (guestToken) {
+    return { "x-guest-token": guestToken };
+  }
+
+  return {};
+};
+
+/**
+ * Read-only session lookup for passive surfaces (e.g. landing page).
+ * Returns an existing Supabase session or a valid server-signed guest session
+ * without minting a new guest token or mutating localStorage.
+ */
+export const getExistingUserSession = async (): Promise<AppUserSession | null> => {
+  if (isSupabaseConfigured) {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (!error && data?.session?.user) {
+        return {
+          user: data.session.user as unknown as AppUserSession["user"],
+          access_token: data.session.access_token,
+        };
       }
     } catch (err) {
       console.warn("Supabase auth getSession check failed:", err);
     }
   }
 
-  // Fallback to local guest session if available in browser
+  if (typeof window !== "undefined") {
+    try {
+      const stored = localStorage.getItem(GUEST_STORAGE_KEY);
+      if (!stored) return null;
+      const parsed = JSON.parse(stored) as AppUserSession;
+      if (
+        typeof parsed?.guestToken === "string" &&
+        parsed.guestToken.length > 0 &&
+        typeof parsed?.user?.id === "string" &&
+        parsed.user.id.length > 0
+      ) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+};
+
+// Retrieve current session (Supabase or server-signed Guest session)
+export const getUserSession = async (): Promise<AppUserSession | null> => {
+  if (isSupabaseConfigured) {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (!error && data?.session?.user) {
+        return {
+          user: data.session.user as unknown as AppUserSession["user"],
+          access_token: data.session.access_token,
+        };
+      }
+    } catch (err) {
+      console.warn("Supabase auth getSession check failed:", err);
+    }
+  }
+
+  let preferredName: string | undefined;
+  let preferredColor: string | undefined;
+
+  // Check local guest session only if it carries a server-signed guestToken
   if (typeof window !== "undefined") {
     const stored = localStorage.getItem(GUEST_STORAGE_KEY);
     if (stored) {
       try {
-        const parsed = JSON.parse(stored);
-        if (parsed.guestToken) {
+        const parsed = JSON.parse(stored) as AppUserSession;
+        if (parsed?.guestToken && parsed?.user?.id) {
           return parsed;
         }
+        // Preserve display preferences while upgrading legacy unsigned session
+        preferredName = parsed?.user?.user_metadata?.userName;
+        preferredColor = parsed?.user?.user_metadata?.userColor;
+        localStorage.removeItem(GUEST_STORAGE_KEY);
       } catch {
         localStorage.removeItem(GUEST_STORAGE_KEY);
       }
     }
   }
 
-  // Generate server-signed guest identity if not present
+  // Acquire server-signed guest identity if not present or legacy unsigned
   try {
-    const res = await fetch("/api/auth/guest-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
-    if (res.ok) {
-      const serverSession = await res.json();
-      if (typeof window !== "undefined") {
-        localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(serverSession));
-      }
-      return serverSession;
-    }
+    return await createGuestSession(preferredName, preferredColor);
   } catch (err) {
     console.warn("Could not acquire server-signed guest token:", err);
+    return null;
   }
-
-  return null;
 };
 
-// Create a guest session with server signature
-export const createGuestSession = (name?: string, preferredColor?: string): AppUserSession => {
-  const defaultColors = [
-    "#3b82f6", // blue
-    "#10b981", // emerald
-    "#f59e0b", // amber
-    "#ef4444", // red
-    "#8b5cf6", // purple
-    "#ec4899", // pink
-    "#06b6d4", // cyan
-  ];
+/**
+ * Creates a server-signed guest session. Must be awaited before navigating or
+ * calling authenticated API routes so requests never race with an unsigned session.
+ */
+export const createGuestSession = async (
+  name?: string,
+  preferredColor?: string
+): Promise<AppUserSession> => {
+  const res = await fetch("/api/auth/guest-session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      preferredName: name?.trim() || undefined,
+      preferredColor: preferredColor || undefined,
+    }),
+  });
 
-  const randomId = "guest_" + Math.random().toString(36).substring(2, 9);
-  const color = preferredColor || defaultColors[Math.floor(Math.random() * defaultColors.length)];
-  const userName = name?.trim() || `Artist_${randomId.slice(-4)}`;
-
-  const session: AppUserSession = {
-    user: {
-      id: randomId,
-      email: `${userName.toLowerCase().replace(/\s+/g, "_")}@guest.local`,
-      user_metadata: {
-        userName,
-        userColor: color,
-        isGuest: true,
-      },
-    },
-  };
-
-  if (typeof window !== "undefined") {
-    localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(session));
-    // Asynchronously upgrade to server-signed token
-    fetch("/api/auth/guest-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preferredName: userName, preferredColor: color }),
-    })
-      .then((r) => r.json())
-      .then((serverSession) => {
-        if (serverSession?.guestToken) {
-          localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(serverSession));
-        }
-      })
-      .catch(() => {});
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof errorData?.message === "string" && errorData.message
+        ? errorData.message
+        : "Failed to create guest session"
+    );
   }
 
-  return session;
+  const serverSession = (await res.json()) as AppUserSession;
+  if (!serverSession?.guestToken || !serverSession?.user?.id) {
+    throw new Error("Server returned an invalid guest session");
+  }
+
+  if (typeof window !== "undefined") {
+    localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(serverSession));
+  }
+
+  return serverSession;
 };
 
 // Sign out
@@ -138,11 +198,16 @@ export const signOutUser = async (): Promise<void> => {
   }
 };
 
-// Fetch user profile by ID (calls server profile route)
+// Fetch user profile by ID (calls authenticated server profile route)
 export const fetchUserById = async (userId: string) => {
   if (typeof window !== "undefined") {
     try {
-      const res = await fetch(`/api/user/profile?userId=${encodeURIComponent(userId)}`);
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch(`/api/user/profile?userId=${encodeURIComponent(userId)}`, {
+        headers: {
+          ...authHeaders,
+        },
+      });
       if (res.ok) {
         const data = await res.json();
         if (data?.user) {
@@ -211,15 +276,21 @@ export const generateUserVideoToken = async (
   roomId?: string,
   accessTicket?: string | null
 ) => {
+  // Skip server token API for local-only demo/legacy rooms (avoids unnecessary 400 errors)
+  if (!roomId || roomId === "demo-room-101" || roomId.startsWith("room_")) {
+    return { token: null, username: userId, isConfigured: false };
+  }
+
   try {
-    const guestToken = getGuestToken();
+    const authHeaders = await getAuthHeaders();
     const res = await fetch("/api/generate-user-video-instance", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(guestToken ? { "x-guest-token": guestToken } : {}),
+        ...authHeaders,
+        ...(accessTicket ? { "x-access-ticket": accessTicket } : {}),
       },
-      body: JSON.stringify({ userId, roomId, accessTicket, guestToken }),
+      body: JSON.stringify({ userId, roomId }),
     });
 
     if (!res.ok) {

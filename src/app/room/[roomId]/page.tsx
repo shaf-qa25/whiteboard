@@ -4,10 +4,11 @@ import React, { useEffect, useState, use, Suspense } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { fetchDrawingRoomById, verifyRoomPasswordOnServer, DrawingRoom } from "@/services/drawing-room.service";
 import { fetchUserById, getUserSession, AppUserSession } from "@/services/user.service";
+import { performRoomUnlock } from "@/lib/batch2Helpers";
 import Navbar from "@/components/Navbar";
 import BoardContainer from "@/components/drawing-room/BoardContainer";
 import Spinner from "@/components/videos/Spinner";
-import { Lock, ArrowLeft, KeyRound, AlertCircle, ShieldAlert, PenTool } from "lucide-react";
+import { ArrowLeft, KeyRound, AlertCircle, ShieldAlert, PenTool } from "lucide-react";
 import Link from "next/link";
 
 interface PageProps {
@@ -71,14 +72,22 @@ function DrawingRoomContent(props: PageProps) {
         if (isCancelled) return;
         setSession(userSession);
 
-        const { room: currentRoom, isPrivateForbidden: forbidden } = await fetchDrawingRoomById(
+        const {
+          room: currentRoom,
+          isPrivateForbidden: forbidden,
+          isPasswordProtected: privateRoomNeedsPassword,
+        } = await fetchDrawingRoomById(
           roomId,
           userSession.user.id
         );
 
         if (forbidden) {
           if (!isCancelled) {
-            setIsPrivateForbidden(true);
+            if (privateRoomNeedsPassword) {
+              setIsLocked(true);
+            } else {
+              setIsPrivateForbidden(true);
+            }
             setIsLoading(false);
           }
           return;
@@ -134,27 +143,32 @@ function DrawingRoomContent(props: PageProps) {
     setPasswordErrorMessage("");
 
     try {
-      const res = await verifyRoomPasswordOnServer(
+      const result = await performRoomUnlock({
         roomId,
-        enteredPassword.trim(),
-        session?.user?.id || "guest_user"
-      );
+        enteredPassword,
+        userId: session?.user?.id,
+        currentRoom: room,
+        verifyPassword: verifyRoomPasswordOnServer,
+        fetchRoom: fetchDrawingRoomById,
+        fetchOwner: fetchUserById,
+      });
 
-      if (res.success) {
-        if (res.accessTicket) {
-          setAccessTicket(res.accessTicket);
-        }
-        if (res.drawing && room) {
-          setRoom({ ...room, drawing: res.drawing });
+      if (result.status === "ignored") return;
+
+      if (result.accessTicket) {
+        setAccessTicket(result.accessTicket);
+      }
+
+      if (result.status === "unlocked") {
+        setRoom(result.room);
+        if (result.owner) {
+          setOwner(result.owner);
         }
         setIsLocked(false);
       } else {
         setPasswordError(true);
-        setPasswordErrorMessage(res.message || "Incorrect passcode. Please try again.");
+        setPasswordErrorMessage(result.message);
       }
-    } catch {
-      setPasswordError(true);
-      setPasswordErrorMessage("Failed to verify passcode. Please try again.");
     } finally {
       setIsVerifying(false);
     }

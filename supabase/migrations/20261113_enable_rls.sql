@@ -1,5 +1,5 @@
 -- ========================================================================
--- MIGRATION: 20261113_enable_rls.sql (FINAL PRODUCTION-CERTIFIED VERSION)
+-- MIGRATION: 20261113_enable_rls.sql (HARDENED - SERVER-ONLY ROOM CREATION)
 -- DESCRIPTION:
 --   1. Enables Row Level Security (RLS) on public."drawing-rooms".
 --   2. Dynamically drops ALL existing policies to eliminate permissive overrides.
@@ -8,13 +8,18 @@
 --   5. Implements Column-Level Security (CLS):
 --      - Revokes table-level and column-level SELECT on "password" from
 --        anon, authenticated, and PUBLIC roles.
---      - Restricts direct client UPDATE to safe columns only (excludes password).
---      - Guarantees password hashes are NEVER readable or directly writable
---        by any client query. All password management is server-side only.
+--      - Revokes direct `anon` INSERT entirely (guest room creation is
+--        strictly server-side via POST /api/room/create with signed tokens).
+--      - Restricts direct client UPDATE to safe columns only (excludes
+--        `password`, `owner`, and `isPasswordProtected` so password state
+--        always stays synchronized on the server).
 --   6. Protects system-owned rooms and prevents ownership tampering.
 -- ========================================================================
 
--- 1. Enable Row Level Security on drawing-rooms table
+-- 1. Wrap entire migration in a transaction for atomic rollback safety
+BEGIN;
+
+-- 2. Enable Row Level Security on drawing-rooms table
 ALTER TABLE public."drawing-rooms" ENABLE ROW LEVEL SECURITY;
 
 -- 2. Dynamically drop ALL existing policies on "drawing-rooms" to eliminate any legacy permissive rules
@@ -45,15 +50,15 @@ CREATE POLICY "Allow owners to read own rooms" ON public."drawing-rooms"
 FOR SELECT
 USING (auth.uid() IS NOT NULL AND auth.uid()::text = owner);
 
--- 6. INSERT: Restrict room creation to valid authenticated user or guest (system rooms blocked)
-CREATE POLICY "Allow room creation" ON public."drawing-rooms"
+-- 6. INSERT: Restrict direct INSERT to authenticated users creating their own room only.
+--    Anonymous/guest room creation MUST go through POST /api/room/create (server service_role)
+--    to prevent unverified guest owner spoofing.
+CREATE POLICY "Allow authenticated owner room creation" ON public."drawing-rooms"
 FOR INSERT
 WITH CHECK (
-  owner != 'system'
-  AND (
-    (auth.uid() IS NOT NULL AND auth.uid()::text = owner)
-    OR (auth.uid() IS NULL AND owner LIKE 'guest_%')
-  )
+  auth.uid() IS NOT NULL
+  AND owner != 'system'
+  AND auth.uid()::text = owner
 );
 
 -- 7. UPDATE: Only authenticated owner can update; system rooms protected & ownership transfer blocked
@@ -82,18 +87,23 @@ USING (
 -- 9. Column-Level Security (CLS):
 -- Revoke all table-level and column-level privileges from anon, authenticated, and PUBLIC.
 REVOKE ALL ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
-REVOKE ALL (password) ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
+REVOKE ALL (password, drawing) ON TABLE public."drawing-rooms" FROM anon, authenticated, public;
 
--- Grant SELECT only on safe non-sensitive columns (password column is NEVER readable by clients)
-GRANT SELECT (id, name, owner, "isPublic", "isPasswordProtected", drawing, created_at, updated_at) 
+-- Grant SELECT only on safe non-sensitive metadata columns (password and drawing are NEVER
+-- readable directly by clients; all canvas reads go through server-authorized GET /api/room/[roomId])
+GRANT SELECT (id, name, owner, "isPublic", "isPasswordProtected", created_at, updated_at)
   ON TABLE public."drawing-rooms" TO anon, authenticated;
 
--- Allow client INSERT and UPDATE only on safe columns (excludes password, which is managed server-only)
-GRANT INSERT (id, name, owner, "isPublic", "isPasswordProtected", drawing, created_at, updated_at) 
-  ON TABLE public."drawing-rooms" TO anon, authenticated;
+-- Allow direct INSERT only for authenticated role on safe columns (password is server-only; anon revoked)
+GRANT INSERT (id, name, owner, "isPublic", drawing, created_at, updated_at)
+  ON TABLE public."drawing-rooms" TO authenticated;
 
-GRANT UPDATE (name, "isPublic", "isPasswordProtected", drawing, updated_at) 
+-- Allow direct UPDATE only for authenticated owners on safe non-security columns
+-- (excludes owner, password, and isPasswordProtected — managed server-side only)
+GRANT UPDATE (name, "isPublic", drawing, updated_at)
   ON TABLE public."drawing-rooms" TO authenticated;
 
 -- Allow authenticated owners to delete their rooms (filtered by RLS)
 GRANT DELETE ON TABLE public."drawing-rooms" TO authenticated;
+
+COMMIT;
