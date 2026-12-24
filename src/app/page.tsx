@@ -24,16 +24,20 @@ import {
   Circle,
   Type
 } from "lucide-react";
-import { getUserSession, AppUserSession } from "@/services/user.service";
+import { getExistingUserSession, AppUserSession } from "@/services/user.service";
 
 export default function LandingPage() {
   const router = useRouter();
   const [session, setSession] = useState<AppUserSession | null>(null);
 
   useEffect(() => {
-    getUserSession().then((s) => {
-      if (s) setSession(s);
+    let isCancelled = false;
+    getExistingUserSession().then((s) => {
+      if (!isCancelled && s) setSession(s);
     });
+    return () => {
+      isCancelled = true;
+    };
   }, []);
 
   return (
@@ -204,7 +208,7 @@ export default function LandingPage() {
               <svg className="hidden sm:block absolute left-68 top-16 w-32 h-16 pointer-events-none" viewBox="0 0 120 40">
                 <path d="M 0 20 Q 60 5, 110 20" stroke="#d95b35" strokeWidth="2.5" strokeDasharray="4 4" fill="none" />
                 <polygon points="112,20 102,15 102,25" fill="#d95b35" />
-                <text x="35" y="14" fill="#d95b35" fontSize="10" fontFamily="Caveat" fontWeight="bold">WebSocket sync</text>
+                <text x="35" y="14" fill="#d95b35" fontSize="10" fontFamily="var(--font-caveat), cursive" fontWeight="bold">WebSocket sync</text>
               </svg>
 
               {/* Architecture Node 2: Supabase Realtime */}

@@ -58,6 +58,47 @@ export const getAuthHeaders = async (): Promise<Record<string, string>> => {
   return {};
 };
 
+/**
+ * Read-only session lookup for passive surfaces (e.g. landing page).
+ * Returns an existing Supabase session or a valid server-signed guest session
+ * without minting a new guest token or mutating localStorage.
+ */
+export const getExistingUserSession = async (): Promise<AppUserSession | null> => {
+  if (isSupabaseConfigured) {
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (!error && data?.session?.user) {
+        return {
+          user: data.session.user as unknown as AppUserSession["user"],
+          access_token: data.session.access_token,
+        };
+      }
+    } catch (err) {
+      console.warn("Supabase auth getSession check failed:", err);
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    try {
+      const stored = localStorage.getItem(GUEST_STORAGE_KEY);
+      if (!stored) return null;
+      const parsed = JSON.parse(stored) as AppUserSession;
+      if (
+        typeof parsed?.guestToken === "string" &&
+        parsed.guestToken.length > 0 &&
+        typeof parsed?.user?.id === "string" &&
+        parsed.user.id.length > 0
+      ) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+};
+
 // Retrieve current session (Supabase or server-signed Guest session)
 export const getUserSession = async (): Promise<AppUserSession | null> => {
   if (isSupabaseConfigured) {
