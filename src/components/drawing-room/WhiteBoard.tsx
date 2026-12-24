@@ -11,6 +11,8 @@ import {
   canApplyRemoteClear,
   canApplyRemoteUndoRedo,
   canClearAllBoardElements,
+  canvasToScreenCoords,
+  computeExportBounds,
   createFallbackUserId,
   drawMultilineText,
   flushPendingAutosave,
@@ -21,6 +23,7 @@ import {
   isSafeLegacyDrawingImage,
   resolveCanvasShortcut,
   restoreClearedElements,
+  shouldBroadcastCursor,
   softClearElements,
 } from "@/lib/batch4Helpers";
 
@@ -125,6 +128,7 @@ export default function WhiteBoard({
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isDirtyRef = useRef<boolean>(false);
   const dprRef = useRef<number>(1);
+  const lastCursorSentRef = useRef({ lastSentAt: 0, lastX: 0, lastY: 0 });
 
   // Stable fallback guest ID initialized once outside render (B-3)
   const [fallbackUserId] = useState<string>(() => createFallbackUserId());
@@ -443,26 +447,79 @@ export default function WhiteBoard({
     }
   }, [room.owner, currentUserId, redrawAllElements, scheduleAutosave]);
 
-  // Export Canvas as Crisp PNG
+  // Export Canvas as tightly cropped High-DPI PNG (preserves eraser transparency on white bg)
   const handleExportImage = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const dpr = dprRef.current || 1;
+    const legacySize = legacyImageRef.current
+      ? { width: canvas.width / dpr, height: canvas.height / dpr }
+      : null;
+
+    const measureCanvas = document.createElement("canvas");
+    const measureCtx = measureCanvas.getContext("2d");
+
+    const bounds = computeExportBounds(elementsRef.current, legacySize, {
+      dpr,
+      padding: 32,
+      maxDimension: 4096,
+      measureTextWidth: measureCtx
+        ? (line, fontSize) => {
+            measureCtx.font = `${fontSize}px sans-serif`;
+            return measureCtx.measureText(line).width;
+          }
+        : undefined,
+    });
+
     const exportCanvas = document.createElement("canvas");
-    exportCanvas.width = canvas.width;
-    exportCanvas.height = canvas.height;
     const exportCtx = exportCanvas.getContext("2d");
     if (!exportCtx) return;
 
-    exportCtx.fillStyle = "#ffffff";
-    exportCtx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
-    exportCtx.drawImage(canvas, 0, 0);
+    if (!bounds) {
+      exportCanvas.width = canvas.width;
+      exportCanvas.height = canvas.height;
+      exportCtx.fillStyle = "#ffffff";
+      exportCtx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+      exportCtx.drawImage(canvas, 0, 0);
+    } else {
+      exportCanvas.width = bounds.pixelWidth;
+      exportCanvas.height = bounds.pixelHeight;
+      exportCtx.fillStyle = "#ffffff";
+      exportCtx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+
+      // Composite onto an intermediate transparent buffer so eraser destination-out
+      // reveals the white PNG background rather than transparent holes.
+      const contentCanvas = document.createElement("canvas");
+      contentCanvas.width = bounds.pixelWidth;
+      contentCanvas.height = bounds.pixelHeight;
+      const contentCtx = contentCanvas.getContext("2d");
+      if (!contentCtx) return;
+
+      if (legacyImageRef.current && legacySize) {
+        contentCtx.save();
+        contentCtx.scale(bounds.scale, bounds.scale);
+        contentCtx.translate(-bounds.x, -bounds.y);
+        contentCtx.drawImage(legacyImageRef.current, 0, 0, legacySize.width, legacySize.height);
+        contentCtx.restore();
+      }
+
+      for (const el of elementsRef.current) {
+        if (el.isDeleted) continue;
+        contentCtx.save();
+        contentCtx.translate(-bounds.x * bounds.scale, -bounds.y * bounds.scale);
+        drawElement(contentCtx, el, bounds.scale);
+        contentCtx.restore();
+      }
+
+      exportCtx.drawImage(contentCanvas, 0, 0);
+    }
 
     const a = document.createElement("a");
     a.download = `${room.name.toLowerCase().replace(/\s+/g, "_")}-board.png`;
     a.href = exportCanvas.toDataURL("image/png");
     a.click();
-  }, [room.name]);
+  }, [room.name, drawElement]);
 
   // Zoom handlers
   const handleZoomIn = () => setZoom((z) => Math.min(z + 0.15, 3));
@@ -706,9 +763,13 @@ export default function WhiteBoard({
     return () => window.removeEventListener("resize", updateSize);
   }, [redrawAllElements]);
 
-  // Broadcast mouse position
+  // Throttled broadcast of mouse position (~20 Hz max, skips sub-1.5px jitter)
   const broadcastCursor = useCallback(
     (canvasX: number, canvasY: number) => {
+      if (!shouldBroadcastCursor(lastCursorSentRef.current, canvasX, canvasY, Date.now())) {
+        return;
+      }
+
       const payload = {
         userId: currentUserId,
         userName: currentUserName,
@@ -829,7 +890,7 @@ export default function WhiteBoard({
     const { x, y } = getCanvasCoords(e.clientX, e.clientY);
     broadcastCursor(x, y);
 
-    if (isPanning) {
+    if (isPanningRef.current) {
       const dx = e.clientX - lastPanPoint.current.x;
       const dy = e.clientY - lastPanPoint.current.y;
       setPan((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
@@ -905,7 +966,7 @@ export default function WhiteBoard({
 
   const finalizePointerInteraction = useCallback(
     (clientX: number, clientY: number) => {
-      if (isPanningRef.current || isPanning) {
+      if (isPanningRef.current) {
         isPanningRef.current = false;
         setIsPanning(false);
         return;
@@ -973,7 +1034,6 @@ export default function WhiteBoard({
       }
     },
     [
-      isPanning,
       getCanvasCoords,
       drawingPen,
       currentUserId,
@@ -1004,6 +1064,7 @@ export default function WhiteBoard({
       }
     };
     const handleWindowBlur = () => {
+      isSpacePressed.current = false;
       if (isPanningRef.current) {
         isPanningRef.current = false;
         setIsPanning(false);
@@ -1013,6 +1074,10 @@ export default function WhiteBoard({
         if (hasActiveCtxSaveRef.current) {
           canvasRef.current?.getContext("2d")?.restore();
           hasActiveCtxSaveRef.current = false;
+        }
+        const previewCanvas = previewCanvasRef.current;
+        if (previewCanvas) {
+          previewCanvas.getContext("2d")?.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
         }
         strokePoints.current = [];
         shapeStart.current = null;
@@ -1145,9 +1210,9 @@ export default function WhiteBoard({
         }}
       />
 
-      {/* Transformed Canvas Container */}
+      {/* Transformed Canvas Container (no transition-transform to eliminate pan/zoom lag) */}
       <div
-        className="absolute top-0 left-0 origin-top-left transition-transform duration-75"
+        className="absolute top-0 left-0 origin-top-left"
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
         }}
@@ -1157,34 +1222,39 @@ export default function WhiteBoard({
           ref={previewCanvasRef}
           className="absolute top-0 left-0 pointer-events-none bg-transparent"
         />
+      </div>
 
-        {/* Live Peer Cursors */}
-        {Array.from(peerCursors.values()).map((peer) => (
-          <div
-            key={peer.userId}
-            className="pointer-events-none absolute z-30 transition-all duration-75 ease-out"
-            style={{
-              transform: `translate(${peer.x}px, ${peer.y}px)`,
-            }}
-          >
-            <svg
-              className="h-5 w-5 drop-shadow-sm"
-              viewBox="0 0 24 24"
-              fill={peer.userColor}
-              stroke="#ffffff"
-              strokeWidth="1.5"
-            >
-              <path d="M5.5 3.21V20.8c0 .45.54.67.85.35l4.86-4.86a.5.5 0 0 1 .35-.15h6.87a.5.5 0 0 0 .35-.85L6.35 2.86a.5.5 0 0 0-.85.35z" />
-            </svg>
-
+      {/* Live Peer Cursors (unscaled viewport overlay so cursors stay crisp at any zoom) */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden z-30">
+        {Array.from(peerCursors.values()).map((peer) => {
+          const screenPos = canvasToScreenCoords(peer.x, peer.y, pan, zoom);
+          return (
             <div
-              className="ml-4 -mt-2 inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold text-white shadow-xs whitespace-nowrap"
-              style={{ backgroundColor: peer.userColor }}
+              key={peer.userId}
+              className="pointer-events-none absolute top-0 left-0 transition-transform duration-75 ease-out"
+              style={{
+                transform: `translate(${screenPos.x}px, ${screenPos.y}px)`,
+              }}
             >
-              {peer.userName}
+              <svg
+                className="h-5 w-5 drop-shadow-sm"
+                viewBox="0 0 24 24"
+                fill={peer.userColor}
+                stroke="#ffffff"
+                strokeWidth="1.5"
+              >
+                <path d="M5.5 3.21V20.8c0 .45.54.67.85.35l4.86-4.86a.5.5 0 0 1 .35-.15h6.87a.5.5 0 0 0 .35-.85L6.35 2.86a.5.5 0 0 0-.85.35z" />
+              </svg>
+
+              <div
+                className="ml-4 -mt-2 inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold text-white shadow-xs whitespace-nowrap"
+                style={{ backgroundColor: peer.userColor }}
+              >
+                {peer.userName}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Inline Text Box for Text Tool (stops pointer propagation - B-6) */}

@@ -77,24 +77,46 @@ export type ConnectStreamResult<
   | { status: "connected"; client: TClient; call: TCall }
   | { status: "error"; message: string };
 
+const disposedCalls = new WeakMap<object, Promise<void>>();
+const disposedClients = new WeakMap<object, Promise<void>>();
+
+/**
+ * Disposes a Stream call and client idempotently. Concurrent or repeated calls
+ * for the same call/client instance share the same in-flight promise so
+ * call.leave() and client.disconnectUser() each run at most once.
+ */
 export async function safelyDisposeStreamSession<TCall extends StreamCallLike>(
   call: TCall | null,
   client: StreamClientLike<TCall> | null,
   onWarn?: (message: string, err: unknown) => void
 ): Promise<void> {
   if (call) {
-    try {
-      await call.leave();
-    } catch (err) {
-      onWarn?.("Failed to leave Stream call cleanly:", err);
+    let callPromise = disposedCalls.get(call);
+    if (!callPromise) {
+      callPromise = (async () => {
+        try {
+          await call.leave();
+        } catch (err) {
+          onWarn?.("Failed to leave Stream call cleanly:", err);
+        }
+      })();
+      disposedCalls.set(call, callPromise);
     }
+    await callPromise;
   }
   if (client) {
-    try {
-      await client.disconnectUser();
-    } catch (err) {
-      onWarn?.("Failed to disconnect Stream video client:", err);
+    let clientPromise = disposedClients.get(client);
+    if (!clientPromise) {
+      clientPromise = (async () => {
+        try {
+          await client.disconnectUser();
+        } catch (err) {
+          onWarn?.("Failed to disconnect Stream video client:", err);
+        }
+      })();
+      disposedClients.set(client, clientPromise);
     }
+    await clientPromise;
   }
 }
 
@@ -314,14 +336,62 @@ export async function runMediaControlAction(
   }
 }
 
+export function isLikelyAuthOrTokenError(err: unknown): boolean {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string"
+          ? (err as { message: string }).message
+          : "";
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("jwt") ||
+    lower.includes("token") ||
+    lower.includes("expired") ||
+    lower.includes("unauthorized") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("401")
+  );
+}
+
 export async function rejoinVideoCall(
-  call: Pick<StreamCallLike, "join"> | null | undefined
+  call: Pick<StreamCallLike, "join"> | null | undefined,
+  options?: {
+    requestFreshSession?: () => Promise<{ ok: boolean; error: string | null } | void>;
+  }
 ): Promise<{ ok: boolean; error: string | null }> {
+  // Prefer requesting a fresh server-signed token/session so expired JWTs cannot loop
+  if (options?.requestFreshSession) {
+    try {
+      const outcome = await options.requestFreshSession();
+      if (outcome && typeof outcome === "object" && "ok" in outcome) {
+        return outcome;
+      }
+      return { ok: true, error: null };
+    } catch {
+      return {
+        ok: false,
+        error: "Could not refresh your video session. Please try again.",
+      };
+    }
+  }
+
   if (!call) {
     return { ok: false, error: "Call session is no longer available. Please refresh." };
   }
-  return runMediaControlAction(
-    () => call.join({ create: true }),
-    "Could not rejoin the video call. Please try again."
-  );
+
+  try {
+    await call.join({ create: true });
+    return { ok: true, error: null };
+  } catch (err) {
+    if (isLikelyAuthOrTokenError(err)) {
+      return {
+        ok: false,
+        error: "Your video session token expired. Please retry to get a fresh token.",
+      };
+    }
+    return { ok: false, error: "Could not rejoin the video call. Please try again." };
+  }
 }

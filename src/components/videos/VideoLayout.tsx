@@ -15,6 +15,7 @@ import {
 import Spinner from "./Spinner";
 import LocalParticipantVideo from "./LocalParticipantVideo";
 import RemoteParticipantVideoList from "./RemoteParticipantVideoList";
+import { useVideoReconnect } from "./VideoWrapper";
 import { Mic, MicOff, Video, VideoOff, ScreenShare, Users, AlertCircle, RefreshCw } from "lucide-react";
 
 interface VideoLayoutProps {
@@ -23,6 +24,7 @@ interface VideoLayoutProps {
 
 export default function VideoLayout({ setParticipantCount }: VideoLayoutProps) {
   const call = useCall();
+  const reconnectWithFreshToken = useVideoReconnect();
   const {
     useCallCallingState,
     useParticipantCount,
@@ -96,7 +98,9 @@ export default function VideoLayout({ setParticipantCount }: VideoLayoutProps) {
     setIsRejoining(true);
     setControlError(null);
     try {
-      const result = await rejoinVideoCall(call);
+      const result = await rejoinVideoCall(call, {
+        requestFreshSession: reconnectWithFreshToken ?? undefined,
+      });
       if (!result.ok) {
         setControlError(result.error);
       }

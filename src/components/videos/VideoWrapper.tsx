@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useRef } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState, useRef } from "react";
 import {
   Call,
   StreamCall,
@@ -34,6 +34,73 @@ interface VideoWrapperProps {
 
 type ConnectionMode = "loading" | "connected" | "fallback" | "error";
 
+type VideoReconnectHandler = () => Promise<{ ok: boolean; error: string | null }>;
+
+const VideoReconnectContext = createContext<VideoReconnectHandler | null>(null);
+
+export function useVideoReconnect(): VideoReconnectHandler | null {
+  return useContext(VideoReconnectContext);
+}
+
+/**
+ * Attaches or clears the fallback local MediaStream on a <video> element and returns
+ * a cleanup that detaches srcObject without stopping tracks still needed on remount.
+ */
+export function syncFallbackVideoElement(
+  videoEl: { srcObject: MediaProvider | null } | null,
+  state: {
+    mode: ConnectionMode;
+    fallbackCamActive: boolean;
+    localStream: MediaStream | null;
+  }
+): () => void {
+  if (!videoEl) {
+    return () => {};
+  }
+
+  const { mode, fallbackCamActive, localStream } = state;
+  if (mode === "fallback" && fallbackCamActive && localStream) {
+    videoEl.srcObject = localStream;
+  } else {
+    videoEl.srcObject = null;
+  }
+
+  return () => {
+    videoEl.srcObject = null;
+  };
+}
+
+/**
+ * Applies a Stream connection outcome while guaranteeing local fallback hardware tracks
+ * are stopped and reset whenever leaving fallback for either connected or error mode.
+ */
+export function applyVideoConnectionOutcome<TClient, TCall>(
+  result:
+    | { status: "connected"; client: TClient; call: TCall }
+    | { status: "fallback" }
+    | { status: "error"; message: string },
+  actions: {
+    setFallbackAllowed: (allowed: boolean) => void;
+    stopAndResetFallbackMedia: () => void;
+    onConnected: (client: TClient, call: TCall) => void;
+    onFallback: () => void;
+    onError: (message: string) => void;
+  }
+): void {
+  if (result.status === "connected") {
+    actions.setFallbackAllowed(false);
+    actions.stopAndResetFallbackMedia();
+    actions.onConnected(result.client, result.call);
+  } else if (result.status === "fallback") {
+    actions.setFallbackAllowed(true);
+    actions.onFallback();
+  } else {
+    actions.setFallbackAllowed(false);
+    actions.stopAndResetFallbackMedia();
+    actions.onError(result.message);
+  }
+}
+
 export default function VideoWrapper({
   children,
   userData,
@@ -45,6 +112,8 @@ export default function VideoWrapper({
   const [mode, setMode] = useState<ConnectionMode>("loading");
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [connectedSessionKey, setConnectedSessionKey] = useState<string | null>(null);
+  const [errorSessionKey, setErrorSessionKey] = useState<string | null>(null);
 
   // Fallback state for real local media preview when Stream credentials are not configured
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -56,16 +125,31 @@ export default function VideoWrapper({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const isUnmountedRef = useRef(false);
+  const isFallbackAllowedRef = useRef(false);
 
   const apiKey = resolveStreamApiKey(process.env.NEXT_PUBLIC_STREAM_CHAT_API_KEY);
   const userId = userData?.id;
   const userDisplayName = userData?.user_metadata?.userName || "Participant";
+  const currentSessionKey = `${userId ?? ""}|${callId}|${apiKey ?? ""}|${accessTicket ?? ""}|${retryNonce}`;
+
+  const stopAndResetFallbackMedia = useCallback(() => {
+    if (localStreamRef.current) {
+      stopTracks(localStreamRef.current.getTracks());
+      localStreamRef.current = null;
+    }
+    setLocalStream(null);
+    setFallbackCamActive(false);
+    setFallbackMicActive(false);
+    setFallbackMediaError(null);
+    setIsTogglingMedia(false);
+  }, []);
 
   // Keep unmount flag current and release all local hardware tracks on unmount
   useEffect(() => {
     isUnmountedRef.current = false;
     return () => {
       isUnmountedRef.current = true;
+      isFallbackAllowedRef.current = false;
       if (localStreamRef.current) {
         stopTracks(localStreamRef.current.getTracks());
         localStreamRef.current = null;
@@ -73,21 +157,14 @@ export default function VideoWrapper({
     };
   }, []);
 
-  // Attach local MediaStream after the <video> element mounts (fixes B-2 black preview bug)
+  // Attach local MediaStream after the <video> element mounts or remounts on session-key rotation (fixes B-2)
   useEffect(() => {
-    const videoEl = videoRef.current;
-    if (!videoEl) return;
-
-    if (fallbackCamActive && localStream) {
-      videoEl.srcObject = localStream;
-    } else {
-      videoEl.srcObject = null;
-    }
-
-    return () => {
-      videoEl.srcObject = null;
-    };
-  }, [fallbackCamActive, localStream]);
+    return syncFallbackVideoElement(videoRef.current, {
+      mode,
+      fallbackCamActive,
+      localStream,
+    });
+  }, [mode, currentSessionKey, fallbackCamActive, localStream]);
 
   useEffect(() => {
     let activeClient: StreamVideoClient | null = null;
@@ -97,6 +174,9 @@ export default function VideoWrapper({
     const initVideoCall = async () => {
       if (!userId || !callId) {
         if (!isCancelled) {
+          isFallbackAllowedRef.current = true;
+          setConnectedSessionKey(null);
+          setErrorSessionKey(null);
           setClient(null);
           setCall(null);
           setMode("fallback");
@@ -106,6 +186,9 @@ export default function VideoWrapper({
 
       if (!apiKey) {
         if (!isCancelled) {
+          isFallbackAllowedRef.current = true;
+          setConnectedSessionKey(null);
+          setErrorSessionKey(null);
           setClient(null);
           setCall(null);
           setMode("fallback");
@@ -140,22 +223,36 @@ export default function VideoWrapper({
         return;
       }
 
-      if (result.status === "connected") {
-        setConnectionError(null);
-        setClient(result.client);
-        setCall(result.call);
-        setMode("connected");
-      } else if (result.status === "fallback") {
-        setConnectionError(null);
-        setClient(null);
-        setCall(null);
-        setMode("fallback");
-      } else {
-        setClient(null);
-        setCall(null);
-        setConnectionError(result.message);
-        setMode("error");
-      }
+      applyVideoConnectionOutcome(result, {
+        setFallbackAllowed: (allowed) => {
+          isFallbackAllowedRef.current = allowed;
+        },
+        stopAndResetFallbackMedia,
+        onConnected: (connectedClient, connectedCall) => {
+          setConnectionError(null);
+          setErrorSessionKey(null);
+          setClient(connectedClient);
+          setCall(connectedCall);
+          setConnectedSessionKey(currentSessionKey);
+          setMode("connected");
+        },
+        onFallback: () => {
+          setConnectionError(null);
+          setConnectedSessionKey(null);
+          setErrorSessionKey(null);
+          setClient(null);
+          setCall(null);
+          setMode("fallback");
+        },
+        onError: (message) => {
+          setConnectedSessionKey(null);
+          setClient(null);
+          setCall(null);
+          setConnectionError(message);
+          setErrorSessionKey(currentSessionKey);
+          setMode("error");
+        },
+      });
     };
 
     void initVideoCall();
@@ -166,14 +263,36 @@ export default function VideoWrapper({
         console.warn(message, err);
       });
     };
-  }, [userId, userDisplayName, callId, apiKey, accessTicket, retryNonce]);
+  }, [
+    userId,
+    userDisplayName,
+    callId,
+    apiKey,
+    accessTicket,
+    retryNonce,
+    currentSessionKey,
+    stopAndResetFallbackMedia,
+  ]);
 
-  const handleRetryConnect = () => {
+  const handleRetryConnect = useCallback(() => {
     setConnectionError(null);
     setClient(null);
     setCall(null);
+    setConnectedSessionKey(null);
+    setErrorSessionKey(null);
     setMode("loading");
     setRetryNonce((n) => n + 1);
+  }, []);
+
+  const handleReconnectWithFreshToken = useCallback(async () => {
+    handleRetryConnect();
+    return { ok: true, error: null };
+  }, [handleRetryConnect]);
+
+  const handleOpenFallbackMode = () => {
+    isFallbackAllowedRef.current = true;
+    setFallbackMediaError(null);
+    setMode("fallback");
   };
 
   const handleToggleFallbackMedia = async (kind: "video" | "audio") => {
@@ -183,6 +302,7 @@ export default function VideoWrapper({
       return;
     }
 
+    isFallbackAllowedRef.current = true;
     setIsTogglingMedia(true);
     setFallbackMediaError(null);
 
@@ -193,7 +313,7 @@ export default function VideoWrapper({
         currentStream: localStreamRef.current,
         getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
         createStream: (tracks) => new MediaStream(tracks),
-        isUnmounted: () => isUnmountedRef.current,
+        isUnmounted: () => isUnmountedRef.current || !isFallbackAllowedRef.current,
       });
 
       if (result.status === "cancelled") return;
@@ -216,7 +336,11 @@ export default function VideoWrapper({
     }
   };
 
-  if (mode === "loading") {
+  const isSessionRotating =
+    (mode === "connected" && connectedSessionKey !== currentSessionKey) ||
+    (mode === "error" && errorSessionKey !== currentSessionKey);
+
+  if (mode === "loading" || isSessionRotating) {
     return (
       <div className="flex h-40 w-full flex-col items-center justify-center rounded-2xl bg-[#faf8f3] border border-[#e8e5df] p-4 text-[#77736d]">
         <Spinner className="h-5 w-5 text-[#d95b35] mb-2" />
@@ -225,19 +349,28 @@ export default function VideoWrapper({
     );
   }
 
-  // Live Stream SDK connected
-  if (mode === "connected" && client && call) {
+  // Live Stream SDK connected (never render a stale client during ticket rotation)
+  if (mode === "connected" && client && call && connectedSessionKey === currentSessionKey) {
     return (
-      <StreamVideo client={client}>
-        <StreamCall call={call}>{children}</StreamCall>
-      </StreamVideo>
+      <VideoReconnectContext.Provider value={handleReconnectWithFreshToken}>
+        <StreamVideo client={client}>
+          <StreamCall call={call}>
+            <React.Fragment key={`${call.cid || callId}:${connectedSessionKey}`}>
+              {children}
+            </React.Fragment>
+          </StreamCall>
+        </StreamVideo>
+      </VideoReconnectContext.Provider>
     );
   }
 
   // Real connection / authorization failure (distinct from Stream being unconfigured)
   if (mode === "error") {
     return (
-      <div className="flex flex-col gap-3 w-full rounded-2xl bg-white p-4 border border-[#fbd7c3] text-[#171717] shadow-paper">
+      <div
+        key={`error:${currentSessionKey}`}
+        className="flex flex-col gap-3 w-full rounded-2xl bg-white p-4 border border-[#fbd7c3] text-[#171717] shadow-paper"
+      >
         <div
           role="alert"
           className="flex items-start gap-2 rounded-xl bg-[#fdf0e7] p-3 text-xs text-[#9c3e1e] border border-[#fbd7c3]"
@@ -257,7 +390,7 @@ export default function VideoWrapper({
           </button>
           <button
             type="button"
-            onClick={() => setMode("fallback")}
+            onClick={handleOpenFallbackMode}
             className="flex items-center justify-center rounded-xl border border-[#e8e5df] bg-white px-3 py-2 text-xs font-semibold text-[#77736d] hover:bg-[#faf8f3] hover:text-[#171717] transition-colors cursor-pointer"
           >
             Camera Test
@@ -272,7 +405,10 @@ export default function VideoWrapper({
   const userColor = userData?.user_metadata?.userColor || "#d95b35";
 
   return (
-    <div className="flex flex-col gap-3 w-full rounded-2xl bg-white p-3.5 border border-[#e8e5df] text-[#171717] shadow-paper">
+    <div
+      key={`fallback:${currentSessionKey}`}
+      className="flex flex-col gap-3 w-full rounded-2xl bg-white p-3.5 border border-[#e8e5df] text-[#171717] shadow-paper"
+    >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
           <span

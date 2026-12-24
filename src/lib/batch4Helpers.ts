@@ -296,3 +296,171 @@ export async function flushPendingAutosave(deps: {
     deps.accessTicket
   );
 }
+
+export interface CursorBroadcastState {
+  lastSentAt: number;
+  lastX: number;
+  lastY: number;
+}
+
+/**
+ * Leading-edge throttle for cursor broadcasts so high-refresh pointermove streams
+ * do not flood Supabase Realtime or BroadcastChannel (default max 20 Hz).
+ */
+export function shouldBroadcastCursor(
+  state: CursorBroadcastState,
+  nextX: number,
+  nextY: number,
+  now: number,
+  minIntervalMs = 50,
+  minDistancePx = 1.5
+): boolean {
+  if (!Number.isFinite(nextX) || !Number.isFinite(nextY)) {
+    return false;
+  }
+  const hasSentBefore = state.lastSentAt > 0;
+  if (hasSentBefore) {
+    if (now - state.lastSentAt < minIntervalMs) {
+      return false;
+    }
+    const dx = nextX - state.lastX;
+    const dy = nextY - state.lastY;
+    if (Math.hypot(dx, dy) < minDistancePx) {
+      return false;
+    }
+  }
+  state.lastSentAt = now;
+  state.lastX = nextX;
+  state.lastY = nextY;
+  return true;
+}
+
+/**
+ * Converts logical canvas coordinates to unscaled viewport/screen coordinates
+ * relative to the whiteboard container so peer cursors stay crisp at any zoom.
+ */
+export function canvasToScreenCoords(
+  canvasX: number,
+  canvasY: number,
+  pan: { x: number; y: number },
+  zoom: number
+): { x: number; y: number } {
+  return {
+    x: canvasX * zoom + pan.x,
+    y: canvasY * zoom + pan.y,
+  };
+}
+
+export interface ExportBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  pixelWidth: number;
+  pixelHeight: number;
+}
+
+function getStrokePadding(el: Batch4Element): number {
+  const baseSize = Number.isFinite(el.size) && el.size > 0 ? el.size : 2;
+  if (el.tool === "highlighter") return baseSize * 1.25;
+  if (el.tool === "eraser") return baseSize;
+  return Math.max(baseSize / 2, 1);
+}
+
+/**
+ * Computes a tight, padded bounding box over visible board content (active elements
+ * and optional legacy bitmap snapshot), capped to maxDimension pixels per side so
+ * extreme coordinates cannot crash PNG export. Returns null for empty boards.
+ */
+export function computeExportBounds(
+  elements: ReadonlyArray<Batch4Element>,
+  legacyImageSize: { width: number; height: number } | null,
+  options: {
+    dpr?: number;
+    padding?: number;
+    maxDimension?: number;
+    measureTextWidth?: (text: string, fontSize: number) => number;
+  } = {}
+): ExportBounds | null {
+  const dpr = options.dpr && options.dpr > 0 ? options.dpr : 1;
+  const padding = options.padding ?? 32;
+  const maxDimension = options.maxDimension ?? 4096;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const includeRect = (x1: number, y1: number, x2: number, y2: number, pad = 0) => {
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+      return;
+    }
+    minX = Math.min(minX, Math.min(x1, x2) - pad);
+    minY = Math.min(minY, Math.min(y1, y2) - pad);
+    maxX = Math.max(maxX, Math.max(x1, x2) + pad);
+    maxY = Math.max(maxY, Math.max(y1, y2) + pad);
+  };
+
+  if (legacyImageSize && legacyImageSize.width > 0 && legacyImageSize.height > 0) {
+    includeRect(0, 0, legacyImageSize.width, legacyImageSize.height, 0);
+  }
+
+  for (const el of elements) {
+    if (el.isDeleted || el.tool === "eraser") continue;
+    const strokePad = getStrokePadding(el);
+
+    if (el.points && el.points.length > 0) {
+      for (const pt of el.points) {
+        includeRect(pt.x, pt.y, pt.x, pt.y, strokePad);
+      }
+    } else if (
+      el.tool === "rectangle" ||
+      el.tool === "circle" ||
+      el.tool === "line" ||
+      el.tool === "arrow"
+    ) {
+      const startX = el.startX ?? 0;
+      const startY = el.startY ?? 0;
+      const endX = el.endX ?? 0;
+      const endY = el.endY ?? 0;
+      const extraPad = el.tool === "arrow" ? strokePad + 15 : strokePad;
+      includeRect(startX, startY, endX, endY, extraPad);
+    } else if (el.tool === "text" && el.text) {
+      const fontSize = Math.max((Number.isFinite(el.size) ? el.size : 4) * 3, 16);
+      const lineHeight = fontSize * 1.25;
+      const lines = splitTextLines(el.text);
+      let maxLineWidth = 0;
+      for (const line of lines) {
+        const w = options.measureTextWidth
+          ? options.measureTextWidth(line, fontSize)
+          : line.length * fontSize * 0.62;
+        if (w > maxLineWidth) maxLineWidth = w;
+      }
+      const startX = el.startX ?? 0;
+      const startY = el.startY ?? 0;
+      includeRect(
+        startX,
+        startY - fontSize,
+        startX + maxLineWidth,
+        startY + Math.max(0, lines.length - 1) * lineHeight + fontSize * 0.3,
+        4
+      );
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return null;
+  }
+
+  const x = Math.floor(minX - padding);
+  const y = Math.floor(minY - padding);
+  const width = Math.max(1, Math.ceil(maxX - minX + padding * 2));
+  const height = Math.max(1, Math.ceil(maxY - minY + padding * 2));
+
+  const scale = Math.min(dpr, maxDimension / Math.max(width, height));
+  const pixelWidth = Math.max(1, Math.min(maxDimension, Math.round(width * scale)));
+  const pixelHeight = Math.max(1, Math.min(maxDimension, Math.round(height * scale)));
+
+  return { x, y, width, height, scale, pixelWidth, pixelHeight };
+}
