@@ -11,50 +11,27 @@ import {
   isValidRoomUuid,
   resolveCallerIdentity,
 } from "@/lib/serverAuth";
+import {
+  buildRateLimitHeaders,
+  createRateLimiter,
+  getTrustedClientIp,
+} from "@/lib/rateLimit";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
 const MAX_PASSWORD_LENGTH = 100;
 
-// In-memory rate limiting map: ip_roomId -> { attempts: number, resetAt: number }
-// Note: Distributed rate limiting (e.g. Upstash Redis) is scheduled for Phase P2 (H-6).
-const rateLimitMap = new Map<string, { attempts: number; resetAt: number }>();
-const MAX_ATTEMPTS = 5;
-const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
-
-function checkRateLimit(key: string): { allowed: boolean; remaining: number; retryAfterSeconds?: number } {
-  const now = Date.now();
-  const record = rateLimitMap.get(key);
-
-  if (!record || now > record.resetAt) {
-    rateLimitMap.set(key, { attempts: 0, resetAt: now + LOCKOUT_MS });
-    return { allowed: true, remaining: MAX_ATTEMPTS };
-  }
-
-  if (record.attempts >= MAX_ATTEMPTS) {
-    const retryAfterSeconds = Math.ceil((record.resetAt - now) / 1000);
-    return { allowed: false, remaining: 0, retryAfterSeconds };
-  }
-
-  return { allowed: true, remaining: MAX_ATTEMPTS - record.attempts };
-}
-
-function recordFailedAttempt(key: string) {
-  const now = Date.now();
-  const record = rateLimitMap.get(key);
-  if (record) {
-    record.attempts += 1;
-  } else {
-    rateLimitMap.set(key, { attempts: 1, resetAt: now + LOCKOUT_MS });
-  }
-}
-
-function clearRateLimit(key: string) {
-  rateLimitMap.delete(key);
-}
+// Rate limit: 5 failed password attempts per 15 minutes per (client IP, room UUID).
+// Uses Upstash Redis when configured; otherwise bounded per-instance memory fallback.
+const passwordRateLimiter = createRateLimiter({
+  namespace: "verify-password",
+  maxRequests: 5,
+  windowMs: 15 * 60 * 1000,
+  maxEntries: 5_000,
+});
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip") || "127.0.0.1";
+    const ip = getTrustedClientIp(req.headers);
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
@@ -147,7 +124,14 @@ export async function POST(req: NextRequest) {
     }
 
     const rateLimitKey = `${ip}_${roomId}`;
-    const rateCheck = checkRateLimit(rateLimitKey);
+    const rateCheck = await passwordRateLimiter.check(rateLimitKey);
+
+    if (rateCheck.error === "redis_unavailable") {
+      return NextResponse.json(
+        { message: "Rate limit service unavailable. Please try again shortly." },
+        { status: 503 }
+      );
+    }
 
     if (!rateCheck.allowed) {
       return NextResponse.json(
@@ -155,25 +139,30 @@ export async function POST(req: NextRequest) {
           message: `Too many failed password attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
           retryAfter: rateCheck.retryAfterSeconds,
         },
-        { status: 429 }
+        { status: 429, headers: buildRateLimitHeaders(rateCheck) }
       );
     }
 
     const isMatch = await verifyRoomPassword(password, data.password);
 
     if (!isMatch) {
-      recordFailedAttempt(rateLimitKey);
-      const remaining = Math.max(0, rateCheck.remaining - 1);
+      const updatedLimit = await passwordRateLimiter.increment(rateLimitKey);
+      if (updatedLimit.error === "redis_unavailable") {
+        return NextResponse.json(
+          { message: "Rate limit service unavailable. Please try again shortly." },
+          { status: 503 }
+        );
+      }
       return NextResponse.json(
         {
           message: "Incorrect room password",
-          remainingAttempts: remaining,
+          remainingAttempts: updatedLimit.remaining,
         },
         { status: 401 }
       );
     }
 
-    clearRateLimit(rateLimitKey);
+    await passwordRateLimiter.reset(rateLimitKey);
     const accessTicket = generateRoomAccessTicket(roomId, callerIdentity.userId, roomState);
 
     return NextResponse.json({

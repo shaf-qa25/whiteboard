@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { generateGuestSessionToken, TicketSecretConfigError } from "@/lib/passwordSecurity";
+import {
+  buildRateLimitHeaders,
+  createRateLimiter,
+  getTrustedClientIp,
+} from "@/lib/rateLimit";
 
 const HEX_COLOR_6_REGEX = /^#[0-9a-fA-F]{6}$/;
 const DEFAULT_COLORS = [
@@ -13,43 +18,34 @@ const DEFAULT_COLORS = [
   "#06b6d4", // cyan
 ];
 
-// In-memory rate limit (distributed Redis limiter scheduled for Phase P2 H-6)
-const guestSessionRateLimit = new Map<string, { count: number; resetAt: number }>();
-const MAX_GUEST_SESSIONS_PER_WINDOW = 30;
-const GUEST_RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_RATE_ENTRIES = 1000;
-
-function checkGuestRateLimit(ip: string): boolean {
-  const now = Date.now();
-  if (guestSessionRateLimit.size > MAX_RATE_ENTRIES) {
-    for (const [key, entry] of guestSessionRateLimit.entries()) {
-      if (now > entry.resetAt) {
-        guestSessionRateLimit.delete(key);
-      }
-    }
-  }
-
-  const entry = guestSessionRateLimit.get(ip);
-  if (!entry || now > entry.resetAt) {
-    guestSessionRateLimit.set(ip, { count: 1, resetAt: now + GUEST_RATE_WINDOW_MS });
-    return true;
-  }
-
-  if (entry.count >= MAX_GUEST_SESSIONS_PER_WINDOW) {
-    return false;
-  }
-
-  entry.count += 1;
-  return true;
-}
+// Rate limit: 30 guest sessions per 10 minutes per client IP.
+// Uses Upstash Redis when configured; otherwise bounded per-instance memory fallback.
+const guestSessionRateLimiter = createRateLimiter({
+  namespace: "guest-session",
+  maxRequests: 30,
+  windowMs: 10 * 60 * 1000,
+  maxEntries: 1_000,
+});
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip") || "127.0.0.1";
-    if (!checkGuestRateLimit(ip)) {
+    const ip = getTrustedClientIp(req.headers);
+    const rateResult = await guestSessionRateLimiter.consume(ip);
+
+    if (rateResult.error === "redis_unavailable") {
       return NextResponse.json(
-        { message: "Too many guest session requests. Please wait before trying again." },
-        { status: 429 }
+        { message: "Rate limit service unavailable. Please try again shortly." },
+        { status: 503 }
+      );
+    }
+
+    if (!rateResult.allowed) {
+      return NextResponse.json(
+        {
+          message: "Too many guest session requests. Please wait before trying again.",
+          retryAfter: rateResult.retryAfterSeconds,
+        },
+        { status: 429, headers: buildRateLimitHeaders(rateResult) }
       );
     }
 

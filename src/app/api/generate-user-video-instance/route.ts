@@ -12,28 +12,22 @@ import {
   isValidRoomUuid,
   resolveCallerIdentity,
 } from "@/lib/serverAuth";
+import {
+  buildRateLimitHeaders,
+  createRateLimiter,
+  getTrustedClientIp,
+} from "@/lib/rateLimit";
 
 const DRAWING_ROOM_TABLE = "drawing-rooms";
 
-// Rate limiting map: ip -> { count: number, resetAt: number }
-// Note: Distributed rate limiting (e.g. Upstash Redis) is scheduled for Phase P2 (H-6).
-const tokenRateLimit = new Map<string, { count: number; resetAt: number }>();
-const MAX_TOKEN_REQUESTS = 20;
-const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
-
-function checkTokenRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = tokenRateLimit.get(ip);
-  if (!entry || now > entry.resetAt) {
-    tokenRateLimit.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return true;
-  }
-  if (entry.count >= MAX_TOKEN_REQUESTS) {
-    return false;
-  }
-  entry.count += 1;
-  return true;
-}
+// Rate limit: 20 token requests per 10 minutes per client IP.
+// Uses Upstash Redis when configured; otherwise bounded per-instance memory fallback.
+const tokenRateLimiter = createRateLimiter({
+  namespace: "video-token",
+  maxRequests: 20,
+  windowMs: 10 * 60 * 1000,
+  maxEntries: 5_000,
+});
 
 /**
  * Generates an HMAC-SHA256 signed Stream JWT token with issued-at and expiration claims.
@@ -62,12 +56,23 @@ function generateStreamJwtToken(secretKey: string, userId: string): string {
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip") || "127.0.0.1";
+    const ip = getTrustedClientIp(req.headers);
+    const rateResult = await tokenRateLimiter.consume(ip);
 
-    if (!checkTokenRateLimit(ip)) {
+    if (rateResult.error === "redis_unavailable") {
       return NextResponse.json(
-        { message: "Too many video token requests. Please wait before generating another token." },
-        { status: 429 }
+        { message: "Rate limit service unavailable. Please try again shortly." },
+        { status: 503 }
+      );
+    }
+
+    if (!rateResult.allowed) {
+      return NextResponse.json(
+        {
+          message: "Too many video token requests. Please wait before generating another token.",
+          retryAfter: rateResult.retryAfterSeconds,
+        },
+        { status: 429, headers: buildRateLimitHeaders(rateResult) }
       );
     }
 
